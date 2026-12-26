@@ -1,0 +1,72 @@
+"""Failures found by the ground-truth benchmarks in benchmarks/."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from leakdetect.layer1_static import analyze_source
+from leakdetect.layer4_stats import prepare_xy, run_layer4
+
+HEAD = """
+from sklearn import preprocessing
+from sklearn.preprocessing import StandardScaler, scale
+from sklearn.model_selection import train_test_split
+"""
+SPLIT = "\na, b, c, d = train_test_split(Z, y)"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Z: object = StandardScaler().fit_transform(X)",
+        "if (Z := StandardScaler().fit_transform(X)) is not None:\n    pass",
+        "s = StandardScaler()\nif s.fit(X):\n    Z = s.transform(X)",
+        "Z = scale(X)",
+        "Z = preprocessing.minmax_scale(X)",
+        "Z = df.groupby('g')['y'].transform('mean')",
+    ],
+)
+def test_static_layer_sees_leaks_it_used_to_miss(body):
+    assert analyze_source(HEAD + body + SPLIT).findings
+
+
+def test_static_layer_follows_an_async_entry_point():
+    body = "async def main():\n    Z = scale(X)\n    a, b = train_test_split(Z)\nasyncio.run(main())"
+    assert analyze_source(HEAD + body).findings
+
+
+@pytest.mark.parametrize("body", ["Z = X.mean(axis=1)", "Z = scale(X, axis=1)"])
+def test_row_wise_statistics_are_not_flagged(body):
+    assert not analyze_source(HEAD + body + SPLIT).findings
+
+
+@pytest.mark.parametrize("kind", ["free_text", "date_string", "datetime"])
+def test_presence_of_a_dropped_value_is_still_checked(kind):
+    y = np.arange(300) % 3 == 0
+    days = pd.date_range("2025-01-01", periods=300)
+    values = {
+        "free_text": pd.Series([f"note {i}" for i in range(300)]),
+        "date_string": pd.Series(days.strftime("%Y-%m-%d")),
+        "datetime": pd.Series(days),
+    }[kind]
+    df = pd.DataFrame({"y": y.astype(int), "x": np.random.default_rng(0).normal(size=300), "late": values.where(y)})
+    assert "late__missing" in {f.feature_or_step for f in run_layer4(df, "y", 1).findings}
+
+
+def test_label_problems_are_reported():
+    df = pd.DataFrame({"y": ["yes", "Yes", "no"] * 20, "x": range(60)})
+    notes = " ".join(prepare_xy(df, "y", "yes")[2])
+    assert "case or spaces" in notes and "3 classes" in notes
+
+
+def test_continuous_target_is_rejected():
+    df = pd.DataFrame({"y": np.arange(100), "x": np.arange(100)})
+    with pytest.raises(ValueError, match="continuous"):
+        prepare_xy(df, "y", 5)
+
+
+def test_presence_of_a_rare_category_value_is_checked():
+    y = np.arange(400) % 25 == 0  # few positives: the text column has few enough levels to be one-hot encoded
+    late = pd.Series([f"note {i}" for i in range(400)]).where(y)
+    df = pd.DataFrame({"y": y.astype(int), "x": np.random.default_rng(0).normal(size=400), "late": late})
+    assert "late__missing" in {f.feature_or_step for f in run_layer4(df, "y", 1).findings}

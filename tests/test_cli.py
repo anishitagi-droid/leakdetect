@@ -31,14 +31,15 @@ def test_cli_exit_status_is_configurable_and_json_is_valid(tmp_path, capsys):
     assert report["summary"]["max_severity"] >= 4
 
 
-def test_cli_rejects_a_bad_positive_label_and_unknown_columns(tmp_path):
+def test_cli_rejects_a_bad_positive_label_and_unknown_columns(tmp_path, capsys):
     from leakdetect.__main__ import main
 
     path = _csv(tmp_path)
-    with pytest.raises(SystemExit, match="not a value"):
-        main([path, "--target", "y", "--positive", "maybe"])
-    with pytest.raises(SystemExit, match="not in"):
-        main([path, "--target", "nope", "--positive", "1"])
+    assert main([path, "--target", "y", "--positive", "maybe"]) == 2  # 1 is reserved for "leak found"
+    assert "not a value" in capsys.readouterr().err
+    assert main([path, "--target", "nope", "--positive", "1"]) == 2
+    assert "not in" in capsys.readouterr().err
+    assert main([str(tmp_path / "missing.csv"), "--target", "y", "--positive", "1"]) == 2
 
 
 @pytest.mark.parametrize(("cast", "positive"), [(float, "1"), (bool, "true"), (bool, "True")])

@@ -69,11 +69,14 @@ On AER the same kind of pipeline bug costs only +0.1pp (n >> p), so a static fin
   ties; Layer 4 on 252 x 750 went from 139 s to 14 s.
 
 ## Testing
-100 tests, run in CI on Python 3.11-3.13 with the latest dependencies and on the oldest supported ones
+115 tests, run in CI on Python 3.11-3.13 with the latest dependencies and on the oldest supported ones
 (pandas 2.2.3, scikit-learn 1.5.2, numpy 1.26.4, scipy 1.13.1, networkx 3.3). Beyond unit tests, bugs were injected one at
 a time to check the suite catches them (mutation checks: 14/14, 12/12 and 9/9 killed on green baselines), and the demo output
 is diffed against a saved baseline after refactors. `REVIEW.md` is the engineering log: every defect found, how, and the fix,
-including two of my own mistakes. The suite takes about 85 s on one CPU because forest fits dominate.
+including two of my own mistakes. The suite takes about 90 s on one CPU because forest fits dominate.
+
+Label-format and script benchmarks with known answers live in `benchmarks/`; results, including what still fails, are
+in [`TEST_LOG.md`](TEST_LOG.md).
 
 ## Limits
 * Findings are evidence for review, not proof. Layer 4 cannot tell a leak from a legitimately dominant feature.

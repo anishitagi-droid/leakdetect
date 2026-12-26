@@ -33,6 +33,7 @@ from .schema import Finding, LayerResult
 LAYER = 4
 MAX_LEVELS = 50  # categorical columns with more levels are dropped (IDs, free text, names)
 MIN_ROWS = 20  # below this, cross-validation and nearest-neighbour MI estimates are meaningless
+MAX_TARGET_VALUES = 20  # a numeric target with more distinct values is a regression target, not a class label
 
 
 def prepare_xy(df: pd.DataFrame, target: str, positive, drop_cols=(), max_levels=MAX_LEVELS):
@@ -43,12 +44,34 @@ def prepare_xy(df: pd.DataFrame, target: str, positive, drop_cols=(), max_levels
         raise ValueError(f"target '{target}' contains missing values; drop or fill those rows first")
     if positive not in set(df[target]):
         raise ValueError(f"positive label {positive!r} not in target values {sorted(map(str, df[target].unique()))}")
+    values = df[target].unique()
+    if (
+        len(values) > MAX_TARGET_VALUES
+        and pd.api.types.is_numeric_dtype(df[target])
+        and not pd.api.types.is_bool_dtype(df[target])
+    ):
+        raise ValueError(
+            f"target '{target}' has {len(values)} distinct numeric values and looks continuous; "
+            "only binary / one-vs-rest targets are supported, so threshold it into classes first"
+        )
     y = (df[target] == positive).astype(int).to_numpy()
     if y.min() == y.max():
         raise ValueError("target has a single class; nothing to predict")
     if np.bincount(y).min() < 2:
         raise ValueError("the smaller class has fewer than 2 rows; it cannot be cross-validated")
     X, notes = df.drop(columns=[target, *drop_cols], errors="ignore"), []
+    norm = str(positive).strip().casefold()
+    near = sorted(repr(v) for v in values if v != positive and str(v).strip().casefold() == norm)
+    if near:
+        notes.append(
+            f"WARNING: target values {near} differ from the positive label {positive!r} only by case or spaces "
+            "and were counted as NEGATIVE; clean the labels if they mean the same class"
+        )
+    if len(values) > 2:
+        notes.append(
+            f"WARNING: target has {len(values)} classes; only '{positive}' vs the rest was checked. "
+            "A leak that separates two other classes can be missed: run once per class"
+        )
 
     num = X.select_dtypes(include=["number", "bool"])
     n_inf = int(np.isinf(num.astype(float)).sum().sum())
@@ -68,6 +91,13 @@ def prepare_xy(df: pd.DataFrame, target: str, positive, drop_cols=(), max_levels
             notes.append(f"dropped {len(cols)} column(s), {why}: {cols[:8]}")
     num, cat = num.drop(columns=all_nan).astype(float), cat.drop(columns=wide).fillna("__missing__")
     missing = [c for c in num if num[c].isna().any()]
+    # WHETHER a dropped text / date value is present can leak the label (a cancellation date, a closure reason)
+    # With two or more levels, "missing" has no single column of its own (get_dummies may even drop it as the baseline)
+    gappy = [c for c in cat if c not in wide and X[c].isna().any() and X[c].nunique() > 1]
+    absent = X[[*when, *wide, *gappy]].isna()
+    absent = absent.loc[:, absent.any() & ~absent.all()].astype(float).add_suffix("__missing")
+    if absent.shape[1]:
+        notes.append(f"added missing-value indicators for text / date column(s): {list(absent.columns)[:8]}")
     if missing:
         notes.append(
             f"median-imputed {len(missing)} numeric column(s) and added `<col>__missing` indicators: {missing[:8]}"
@@ -75,6 +105,7 @@ def prepare_xy(df: pd.DataFrame, target: str, positive, drop_cols=(), max_levels
     parts = [
         num.fillna(num.median()),
         num[missing].isna().astype(float).add_suffix("__missing"),
+        absent,
         pd.get_dummies(cat, drop_first=True, dtype=float) if cat.shape[1] else cat,
     ]
     features = pd.concat(parts, axis=1).reset_index(drop=True)

@@ -6,7 +6,7 @@ modelling script.
 
 Layers 2 (runtime provenance) and 3 (feature-store point-in-time) need live Python objects / a feature store, so
 they are used through the Python API (see demo/). Exit status is 1 when a finding reaches --fail-severity, so the
-command can gate a CI job.
+command can gate a CI job; bad input (unreadable file, unusable target) exits 2, so it cannot be mistaken for a finding.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ def _resolve_positive(df, target, raw):
     values = df[target].dropna().unique()
     match = next((v for v in values if _same(v, raw)), None)
     if match is None:
-        sys.exit(f"error: --positive {raw!r} is not a value of '{target}' (values: {sorted(map(str, values))[:10]})")
+        raise ValueError(f"--positive {raw!r} is not a value of '{target}' (values: {sorted(map(str, values))[:10]})")
     return match
 
 
@@ -55,18 +55,29 @@ def main(argv=None) -> int:
     ap.add_argument("--fail-severity", type=int, default=4, help="exit 1 at/above this severity; 0 never fails")
     args = ap.parse_args(argv)
 
-    df = pd.read_csv(args.csv)
-    for col in (args.target, *args.drop, *([args.group] if args.group else [])):
-        if col not in df.columns:
-            sys.exit(f"error: column {col!r} not in {args.csv} (columns: {list(df.columns)[:12]}...)")
-    results = [
-        run_layer4(
-            df, args.target, _resolve_positive(df, args.target, args.positive), drop_cols=args.drop, groups=args.group
-        )
-    ]
-    if args.script:
-        results.append(analyze_file(args.script))
+    try:
+        df = pd.read_csv(args.csv)
+        for col in (args.target, *args.drop, *([args.group] if args.group else [])):
+            if col not in df.columns:
+                raise ValueError(f"column {col!r} not in {args.csv} (columns: {list(df.columns)[:12]}...)")
+        results = [
+            run_layer4(
+                df,
+                args.target,
+                _resolve_positive(df, args.target, args.positive),
+                drop_cols=args.drop,
+                groups=args.group,
+            )
+        ]
+        if args.script:
+            results.append(analyze_file(args.script))
+    except (OSError, ValueError) as e:  # pandas parse errors are ValueErrors
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     report = aggregate(results)
+    for note in results[0].notes:
+        if note.startswith("WARNING"):
+            print(note, file=sys.stderr)
     print(to_json(report) if args.json else to_markdown(report))
     worst = report["summary"]["max_severity"]
     return int(args.fail_severity > 0 and worst >= args.fail_severity)

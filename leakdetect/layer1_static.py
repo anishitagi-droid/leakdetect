@@ -34,6 +34,9 @@ FIT_KINDS = {"fit", "fit_transform", "fit_resample"}
 FIT_OR_STAT = FIT_KINDS | {"stat"}
 CAT_FIT = ("preproc", "selection", "target_encoding", "oversample")
 STAT_FUNCS = {"mean", "std", "median", "var", "min", "max", "quantile"}
+# sklearn.preprocessing functions that learn statistics from the whole array they are given
+SCALE_FUNCS = {"scale", "minmax_scale", "maxabs_scale", "robust_scale", "quantile_transform", "power_transform"}
+AGG_METHODS = {"transform", "agg", "aggregate"}  # groupby(...).transform("mean") and friends
 _UNKNOWN_FIT = {
     "fit_transform": ("preproc", "<unknown transformer>"),
     "fit_resample": ("oversample", "<unknown sampler>"),
@@ -54,13 +57,19 @@ class _Builder(ast.NodeVisitor):
         self.g = nx.DiGraph()
         self.cur, self.gcur = {}, None  # current scope; enclosing scope while a function is inlined
         self.objcls = {}  # variable -> class name of the object last assigned to it
-        self.funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        defs = (ast.FunctionDef, ast.AsyncFunctionDef)
+        self.funcs = {n.name: n for n in tree.body if isinstance(n, defs)}
+        self.scale_names, self.prep_modules = {}, set()  # local alias -> function; aliases of sklearn.preprocessing
+        for n in ast.walk(tree):
+            if not isinstance(n, ast.ImportFrom):
+                continue
+            for a in n.names:
+                if n.module == "sklearn.preprocessing" and a.name in SCALE_FUNCS:
+                    self.scale_names[a.asname or a.name] = a.name
+                elif n.module == "sklearn" and a.name == "preprocessing":
+                    self.prep_modules.add(a.asname or a.name)
         self.methods = {
-            (c.name, m.name): m
-            for c in tree.body
-            if isinstance(c, ast.ClassDef)
-            for m in c.body
-            if isinstance(m, ast.FunctionDef)
+            (c.name, m.name): m for c in tree.body if isinstance(c, ast.ClassDef) for m in c.body if isinstance(m, defs)
         }
         self.ret_stack = []  # one set of returned sources per active inline; its length is the inline depth
         self.loop_depth = 0  # >0 while inside a CV loop body
@@ -109,6 +118,11 @@ class _Builder(ast.NodeVisitor):
             return {self._read(node.id)} if isinstance(node.ctx, ast.Load) else set()
         if isinstance(node, ast.Call):
             return self._call(node)
+        if isinstance(node, ast.NamedExpr):  # (z := scaler.fit_transform(x))
+            srcs = self._expr(node.value)
+            self.objcls[node.target.id] = self._recv_class(node.value) if isinstance(node.value, ast.Call) else None
+            self._assign(node.target.id, srcs, node.lineno)
+            return srcs
         return set().union(*(self._expr(ch) for ch in ast.iter_child_nodes(node)))
 
     def _call(self, node):
@@ -134,17 +148,39 @@ class _Builder(ast.NodeVisitor):
             return self._node("cv_eval", args, ln, name=f"{cls}.fit")
         if recv is not None and fname in FIT_KINDS and (out := self._fit_call(node, fname, cls, recv, args)):
             return out
-        if fname in STAT_FUNCS:
+        if (func := self._scale_func(node.func)) and not self._row_wise(node):
+            name = f"sklearn.preprocessing.{func}"
+            attrs = {"cls": func, "category": "preproc", "in_cv_loop": self.loop_depth > 0, "supervised": False}
+            return self._node("fit_transform", args, ln, name=name, **attrs)
+        stat = fname
+        if fname in AGG_METHODS and recv is not None and node.args and isinstance(node.args[0], ast.Constant):
+            stat = node.args[0].value
+        if stat in STAT_FUNCS and not self._row_wise(node):
             return self._node(
                 "stat",
                 args | recv_srcs,
                 ln,
-                name=f"pandas/numpy .{fname}()",
-                cls=f".{fname}()",
+                name=f"pandas/numpy .{stat}()",
+                cls=f".{stat}()",
                 category="preproc",
                 flow_only=True,
             )
         return args | recv_srcs
+
+    def _scale_func(self, f):
+        if isinstance(f, ast.Name):
+            return self.scale_names.get(f.id)
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in self.prep_modules:
+            return f.attr if f.attr in SCALE_FUNCS else None
+        return None
+
+    @staticmethod
+    def _row_wise(node):
+        """axis=1 computes each row from itself, so it cannot carry information between rows."""
+        return any(
+            k.arg == "axis" and isinstance(k.value, ast.Constant) and k.value.value in (1, "columns")
+            for k in node.keywords
+        )
 
     def _fit_call(self, node, fname, cls, recv, args):
         """Node for a fit/fit_transform/fit_resample call on a recognised estimator, else None."""
@@ -213,6 +249,17 @@ class _Builder(ast.NodeVisitor):
                 is_item = isinstance(t, (ast.Subscript, ast.Attribute))
                 prior = {self.cur[name]} if is_item and name in self.cur else set()
                 self._assign(name, srcs | prior, node.lineno)
+
+    def visit_AnnAssign(self, node):
+        if node.value is not None:
+            self.visit_Assign(ast.copy_location(ast.Assign(targets=[node.target], value=node.value), node))
+
+    def visit_Call(self, node):
+        """Calls reached by generic traversal (if/while tests, with items) must be analysed too."""
+        self._expr(node)
+
+    def visit_NamedExpr(self, node):
+        self._expr(node)
 
     def visit_AugAssign(self, node):
         for name in self._targets(node.target):
