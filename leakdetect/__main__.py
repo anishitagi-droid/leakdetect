@@ -32,7 +32,7 @@ def _same(value, raw):
             return float(raw) == float(value)
         except ValueError:
             return False
-    return str(value) == raw
+    return str(value).strip() == raw.strip()
 
 
 def _resolve_positive(df, target, raw):
@@ -48,6 +48,7 @@ def main(argv=None) -> int:
     ap.add_argument("csv")
     ap.add_argument("--target", required=True, help="name of the target column")
     ap.add_argument("--positive", required=True, help="the target value treated as the positive class")
+    ap.add_argument("--one-vs-rest", action="store_true", help="target has 3+ real classes: positive vs all others")
     ap.add_argument("--drop", nargs="*", default=[], metavar="COL", help="columns to ignore (row ids, ...)")
     ap.add_argument("--group", metavar="COL", help="entity id column (patient, user, ...): test for entity leakage")
     ap.add_argument("--script", help="python file with the modelling pipeline, checked statically (Layer 1)")
@@ -67,6 +68,7 @@ def main(argv=None) -> int:
                 _resolve_positive(df, args.target, args.positive),
                 drop_cols=args.drop,
                 groups=args.group,
+                one_vs_rest=args.one_vs_rest,
             )
         ]
         if args.script:

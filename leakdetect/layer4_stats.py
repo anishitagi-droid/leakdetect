@@ -36,12 +36,20 @@ MIN_ROWS = 20  # below this, cross-validation and nearest-neighbour MI estimates
 MAX_TARGET_VALUES = 20  # a numeric target with more distinct values is a regression target, not a class label
 
 
-def prepare_xy(df: pd.DataFrame, target: str, positive, drop_cols=(), max_levels=MAX_LEVELS):
+def _strip(v):
+    return v.strip() if isinstance(v, str) else v
+
+
+def prepare_xy(df: pd.DataFrame, target: str, positive, drop_cols=(), max_levels=MAX_LEVELS, one_vs_rest=False):
     """Returns (X, y, notes): a NaN-free float matrix, a 0/1 target, and a note for every transformation applied."""
     if df.columns.duplicated().any():
         raise ValueError(f"duplicate column names: {sorted(set(df.columns[df.columns.duplicated()]))}")
     if df[target].isna().any():
         raise ValueError(f"target '{target}' contains missing values; drop or fill those rows first")
+    raw = df[target].astype(object)  # categoricals with different category sets cannot be compared
+    labels, positive = raw.map(_strip).infer_objects(), _strip(positive)
+    stripped = int((raw.map(_strip) != raw).sum())
+    df = df.assign(**{target: labels})
     if positive not in set(df[target]):
         raise ValueError(f"positive label {positive!r} not in target values {sorted(map(str, df[target].unique()))}")
     values = df[target].unique()
@@ -59,14 +67,16 @@ def prepare_xy(df: pd.DataFrame, target: str, positive, drop_cols=(), max_levels
         raise ValueError("target has a single class; nothing to predict")
     if np.bincount(y).min() < 2:
         raise ValueError("the smaller class has fewer than 2 rows; it cannot be cross-validated")
-    X, notes = df.drop(columns=[target, *drop_cols], errors="ignore"), []
-    norm = str(positive).strip().casefold()
-    near = sorted(repr(v) for v in values if v != positive and str(v).strip().casefold() == norm)
-    if near:
-        notes.append(
-            f"WARNING: target values {near} differ from the positive label {positive!r} only by case or spaces "
-            "and were counted as NEGATIVE; clean the labels if they mean the same class"
+    if len(values) > 2 and not one_vs_rest:
+        counts = df[target].value_counts().head(10)
+        shown = ", ".join(f"{k!r}: {v}" for k, v in zip(counts.index.tolist(), counts.tolist(), strict=True))
+        raise ValueError(
+            f"target '{target}' has {len(values)} distinct values ({shown}). Clean typos / unknown markers / mixed "
+            "spellings, or pass one_vs_rest=True (--one-vs-rest) if these really are separate classes"
         )
+    X, notes = df.drop(columns=[target, *drop_cols], errors="ignore"), []
+    if stripped:
+        notes.append(f"WARNING: trimmed leading/trailing spaces from {stripped} target value(s)")
     if len(values) > 2:
         notes.append(
             f"WARNING: target has {len(values)} classes; only '{positive}' vs the rest was checked. "
@@ -182,10 +192,10 @@ def single_feature_power(X, y, auc_threshold=0.95, seed=0):
             LAYER,
             r.feature,
             "single-feature-predictive-power",
-            5 if r.auc >= 0.99 else 4,
+            5 if r.auc >= 0.999 else 4 if r.auc >= 0.99 else 3,
             f"'{r.feature}' alone reaches CV AUC {r.auc:.3f} (monotone {r.auc_monotone:.3f}, "
             f"depth-2 tree {r.auc_tree:.3f}); full 5-fold random forest AUC is {full:.3f}. "
-            f"A single column matching the entire model's performance is a strong target-proxy signal.",
+            f"Strong predictors can be legitimate; near-perfect ones (0.99+) rarely are.",
             f"Check whether '{r.feature}' is observable before the label exists. "
             f"Drop it, or refit and report metrics without it.",
         )
@@ -223,8 +233,8 @@ def high_mutual_information(X, y, ratio_threshold=0.5, seed=0):
 def perfect_separation(X, y, min_support=0.10, alpha=0.01, strong_coverage=0.9):
     """Depth-1 stump per feature. Flags a side that is 100% one class, holds >= min_support of the rows and whose
     chance probability (class prior ** rows, Bonferroni-corrected over features x thresholds) is below alpha.
-    Severity 4 when the rule classifies >= `strong_coverage` of its class perfectly (leak-grade) or chance is
-    < 1e-12; otherwise 3, because a clean tail can also be a legitimately strong feature."""
+    Severity 4 only when the rule classifies >= `strong_coverage` of its class perfectly; otherwise 3. A tiny chance
+    probability shows the pattern is real, not that it is a leak, so it never raises the severity."""
     n, d = len(y), X.shape[1]
     prior = {0: 1 - y.mean(), 1: y.mean()}
     findings = []
@@ -244,7 +254,7 @@ def perfect_separation(X, y, min_support=0.10, alpha=0.01, strong_coverage=0.9):
             if p >= alpha:
                 continue
             coverage = k / int((y == cls).sum())
-            strong |= coverage >= strong_coverage or p < 1e-12
+            strong |= coverage >= strong_coverage
             rules.append(
                 f"'{c} {op} {thr:.4g}' covers {k} rows ({k / n:.0%}), all class {cls} = {coverage:.0%} of "
                 f"that class (chance probability {p:.1e} after correcting for {d} features x {n} thresholds)"
@@ -429,6 +439,7 @@ def run_layer4(
     auc_threshold=0.95,
     mi_ratio=0.5,
     groups=None,
+    one_vs_rest=False,
 ):
     if len(df) < MIN_ROWS:
         raise ValueError(f"{len(df)} rows is too few for these statistics (minimum {MIN_ROWS})")
@@ -437,7 +448,8 @@ def run_layer4(
             raise ValueError(f"group column {groups!r} not in the data")
         if df[groups].isna().any():
             raise ValueError(f"group column {groups!r} contains missing values")
-    X, y, notes = prepare_xy(df, target, positive, (*drop_cols, *([groups] if groups is not None else [])))
+    ignored = (*drop_cols, *([groups] if groups is not None else []))
+    X, y, notes = prepare_xy(df, target, positive, ignored, one_vs_rest=one_vs_rest)
     res = LayerResult(LAYER, "ok", notes=notes)
     f1, tbl, full = single_feature_power(X, y, auc_threshold, seed)
     f2, mi_tbl = high_mutual_information(X, y, mi_ratio, seed)

@@ -29,7 +29,9 @@ leakdetect data.csv --target y --positive 1 --drop row_id            # dataset c
 leakdetect data.csv --target y --positive 1 --group patient_id       # + entity leakage
 leakdetect data.csv --target y --positive 1 --script train.py        # + static check of the modelling script (Layer 1)
 ```
-Exit status is 1 when a finding reaches `--fail-severity` (default 4), so it can gate CI. Layers 2 and 3 need live
+Exit status is 1 when a finding reaches `--fail-severity` (default 4), so it can gate CI. Severity 4+ is reserved for
+near-deterministic evidence; merely strong features are severity 3 ("review"), so use `--fail-severity 3` to be strict
+(more false alarms). A target with more than two values is rejected unless you pass `--one-vs-rest`. Layers 2 and 3 need live
 Python objects or a feature store and are used through the Python API (see `demo/`).
 
 To reproduce every number below: `bash data/fetch.sh` (downloads 7 public datasets and verifies SHA-256 checksums; the
@@ -69,7 +71,7 @@ On AER the same kind of pipeline bug costs only +0.1pp (n >> p), so a static fin
   ties; Layer 4 on 252 x 750 went from 139 s to 14 s.
 
 ## Testing
-115 tests, run in CI on Python 3.11-3.13 with the latest dependencies and on the oldest supported ones
+121 tests, run in CI on Python 3.11-3.13 with the latest dependencies and on the oldest supported ones
 (pandas 2.2.3, scikit-learn 1.5.2, numpy 1.26.4, scipy 1.13.1, networkx 3.3). Beyond unit tests, bugs were injected one at
 a time to check the suite catches them (mutation checks: 14/14, 12/12 and 9/9 killed on green baselines), and the demo output
 is diffed against a saved baseline after refactors. `REVIEW.md` is the engineering log: every defect found, how, and the fix,

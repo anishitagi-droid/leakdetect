@@ -59,9 +59,33 @@ Held-out misses (still open): a split made by slicing (`Z[:800]`), so no split i
 
 ## Reproduce
 ```
-pytest -q                                   # 115 passed
+pytest -q                                   # 121 passed
 python benchmarks/label_benchmark.py        # several minutes on one CPU
 python benchmarks/script_benchmark.py
 python benchmarks/script_holdout.py
 bash data/fetch.sh && python demo/run_examples.py report/examples
 ```
+
+## Second pass: stress tests on real data and dirty labels
+
+The first pass's "0 false flags" was misleading: its legitimate columns were mostly weak. Untouched real datasets were
+flagged at severity 4+ (breast cancer 5 of 30 features, wine 1 of 13, digits 1 of 64).
+
+Changes: severity 4+ now needs AUC >= 0.99 or a pure rule covering >= 90% of a class (a tiny p-value alone no longer
+counts); label spaces are trimmed; a target with more than two values is rejected unless `--one-vs-rest` /
+`one_vs_rest=True` (**breaking change** for multiclass callers).
+
+Old vs new on iris, wine classes 1-2 and digits 1/3/5/8, not used to pick the thresholds:
+
+| | before | after |
+|---|---|---|
+| clean datasets that fail CI | 4/9 (8 columns) | 2/9 (4 columns, iris) |
+| fails CI: exact copy, noise sd 0.15 / 0.25, post-outcome amount | 5/5 each | 5/5 each |
+| fails CI: label with 2% flipped | 5/5 | 4/5 |
+| fails CI: label with 5% flipped | 5/5 | **1/5** (still reported at severity 3: 5/5) |
+
+That last row is the cost of fewer false alarms. `--fail-severity 3` restores strict gating.
+
+Still failing: leaks that need two columns together (XOR, sum: 0/6 each), 15%-noisy label copies (0/6), genuinely
+separable classes such as iris (indistinguishable from a leak by statistics alone). Those stress scripts are not
+committed.

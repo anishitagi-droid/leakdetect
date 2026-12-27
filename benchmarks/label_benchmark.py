@@ -97,7 +97,7 @@ def run(name, seed):
     df.to_csv(buf, index=False)
     buf.seek(0)
     df = pd.read_csv(buf)
-    res = run_layer4(df, "target", _resolve_positive(df, "target", positive), seed=seed)
+    res = run_layer4(df, "target", _resolve_positive(df, "target", positive), seed=seed, one_vs_rest=True)
     sev = {}
     for f in res.findings:
         col = f.feature_or_step

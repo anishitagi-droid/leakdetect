@@ -166,7 +166,7 @@ def entity_leakage():
         ("VerbAgg: response ~ person + item covariates", "data/VerbAgg.csv", "r2", "Y", "id", ("rownames", "resp")),
     ):
         df = pd.read_csv(path)
-        X, y, _ = prepare_xy(df, target, positive, drop_cols=(*drop, group))
+        X, y, _ = prepare_xy(df, target, positive, drop_cols=(*drop, group), one_vs_rest=True)
         show(name, X, y, df[group].to_numpy())
         if group == "Chick":
             chick = (X, y, df[group].to_numpy())
