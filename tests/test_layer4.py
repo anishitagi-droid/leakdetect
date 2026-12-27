@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from leakdetect.layer4_stats import _material_gap, group_leakage, prepare_xy, run_layer4, split_similarity_check
+from leakdetect.layer4_stats import _material_gap, group_leakage, prepare_xy, run_layer4
 
 warnings.filterwarnings("ignore")
 
@@ -40,20 +40,6 @@ def test_label_proxy_feature_caught():
 def test_conditional_zero_feature_caught_by_stump_rule():
     r = run_layer4(synth(leak="conditional_zero"), "y", 1)
     assert "after_event" in feats(r, "perfect-separation-rule")
-
-
-def test_train_test_too_similar_detected_when_test_is_copy_of_train():
-    X, _, _ = prepare_xy(synth(), "y", 1)
-    tr = X.iloc[:500]
-    te = tr.iloc[:200] + np.random.default_rng(1).normal(scale=1e-4, size=(200, X.shape[1]))
-    f, _ = split_similarity_check(tr, te, n_perm=200)
-    assert f and f[0].leakage_type == "train-test-too-similar"
-
-
-def test_random_split_not_flagged_as_similar():
-    X, _, _ = prepare_xy(synth(), "y", 1)
-    f, _ = split_similarity_check(X.iloc[:600], X.iloc[600:], n_perm=200)
-    assert not [x for x in f if x.leakage_type == "train-test-too-similar"]
 
 
 def test_post_period_metadata_flagged_and_skip_noted():
@@ -96,25 +82,6 @@ def test_prepare_xy_rejects_unusable_targets_with_a_clear_error(kwargs):
         df["y"] = 1
     with pytest.raises(ValueError):
         prepare_xy(df, "y", kwargs["positive"])
-
-
-def test_vectorised_ks_equals_scipy_including_heavy_ties():
-    from scipy.stats import ks_2samp
-    from leakdetect.layer4_stats import _ks_per_column, _ks_prepare
-
-    rng = np.random.default_rng(1)
-    P = np.column_stack(
-        [
-            rng.integers(0, 4, 300),
-            rng.normal(size=300),
-            np.round(rng.normal(size=300), 1),
-            rng.integers(0, 2, 300) * 1.0,
-        ]
-    )
-    in_a = rng.permutation(np.arange(300) < 180)
-    order, last = _ks_prepare(P)
-    ref = [ks_2samp(P[in_a, j], P[~in_a, j]).statistic for j in range(4)]
-    assert np.allclose(_ks_per_column(in_a, order, last, 180, 120), ref)
 
 
 def test_monotone_auc_is_direction_aware():

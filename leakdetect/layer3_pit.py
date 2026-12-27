@@ -150,6 +150,19 @@ def check_point_in_time(label_records, feature_records, training_set, freshness_
                 "Ignore if the drop is intentional.",
             )
         )
+    unlabelled = ~keys.set_index(KEYS).index.isin(labels.set_index(KEYS).index)
+    if unlabelled.any():
+        findings.append(
+            Finding(
+                LAYER,
+                "training_set",
+                "unverified-training-rows",
+                3,
+                f"{int(unlabelled.sum())}/{len(keys)} training rows match no label record, so their feature values "
+                f"were NOT verified.",
+                "Pass a label record for every training row, or remove the extra rows.",
+            )
+        )
     for f in sorted(feature_records.feature_name.unique()):
         if f not in training_set.columns:
             findings.append(
@@ -228,7 +241,9 @@ def check_online_offline_skew(offline, online, tol=1e-6):
         n_diff = int((~_close(both.value_off, both.value_on, tol)).sum())
         if not (n_diff or only_one_path):
             continue
-        max_diff = np.abs(both.value_off.astype(float) - both.value_on.astype(float)).max() if len(both) else np.nan
+        numbers = [pd.to_numeric(both[c], errors="coerce") for c in ("value_off", "value_on")]
+        gap = np.abs(numbers[0] - numbers[1]).max()
+        size = f" (max abs diff {gap:.4g})" if pd.notna(gap) else ""  # text features have no distance
         affected = (n_diff + only_one_path) / len(g)
         out.append(
             Finding(
@@ -237,7 +252,7 @@ def check_online_offline_skew(offline, online, tol=1e-6):
                 "online-offline-skew",
                 4 if affected > 0.05 else 3,
                 f"{n_diff} of {len(both)} comparable '{f}' values differ between batch and online "
-                f"(max abs diff {max_diff:.4g}); {only_one_path} keys exist in only one path. "
+                f"{size}; {only_one_path} keys exist in only one path. "
                 f"Affected: {affected:.1%}.",
                 "Make both paths use one transformation definition; add a parity test.",
             )

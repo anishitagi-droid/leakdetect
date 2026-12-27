@@ -12,13 +12,15 @@ command can gate a CI job; bad input (unreadable file, unusable target) exits 2,
 from __future__ import annotations
 
 import argparse
+import ast
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from .aggregator import aggregate, to_json, to_markdown
-from .layer1_static import analyze_file
+from .layer1_static import analyze_source
 from .layer4_stats import run_layer4
 
 
@@ -51,6 +53,9 @@ def main(argv=None) -> int:
     ap.add_argument("--one-vs-rest", action="store_true", help="target has 3+ real classes: positive vs all others")
     ap.add_argument("--drop", nargs="*", default=[], metavar="COL", help="columns to ignore (row ids, ...)")
     ap.add_argument("--group", metavar="COL", help="entity id column (patient, user, ...): test for entity leakage")
+    ap.add_argument(
+        "--post-period", nargs="+", default=[], metavar="COL", help="columns only known after the prediction point"
+    )
     ap.add_argument("--script", help="python file with the modelling pipeline, checked statically (Layer 1)")
     ap.add_argument("--json", action="store_true", help="print the JSON report instead of markdown")
     ap.add_argument("--fail-severity", type=int, default=4, help="exit 1 at/above this severity; 0 never fails")
@@ -58,7 +63,7 @@ def main(argv=None) -> int:
 
     try:
         df = pd.read_csv(args.csv)
-        for col in (args.target, *args.drop, *([args.group] if args.group else [])):
+        for col in (args.target, *args.drop, *args.post_period, *([args.group] if args.group else [])):
             if col not in df.columns:
                 raise ValueError(f"column {col!r} not in {args.csv} (columns: {list(df.columns)[:12]}...)")
         results = [
@@ -69,11 +74,16 @@ def main(argv=None) -> int:
                 drop_cols=args.drop,
                 groups=args.group,
                 one_vs_rest=args.one_vs_rest,
+                feature_metadata=dict.fromkeys(args.post_period, "post_application") or None,
             )
         ]
         if args.script:
-            results.append(analyze_file(args.script))
-    except (OSError, ValueError) as e:  # pandas parse errors are ValueErrors
+            source = Path(args.script).read_text()
+            ast.parse(source, args.script)  # a script that was asked for but cannot be checked is an error, not a pass
+            results.append(analyze_source(source, args.script))
+            if results[-1].status == "skipped":
+                print(f"WARNING: script check did not run: {results[-1].reason}", file=sys.stderr)
+    except (OSError, ValueError, SyntaxError) as e:  # pandas parse errors are ValueErrors
         print(f"error: {e}", file=sys.stderr)
         return 2
     report = aggregate(results)

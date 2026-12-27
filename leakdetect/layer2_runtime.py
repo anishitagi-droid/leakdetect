@@ -53,12 +53,20 @@ def row_hashes(X) -> np.ndarray:
 
 
 @dataclass
+class _Split:
+    train: set[int]  # lineage roots
+    held: dict[int, str]  # root -> "test" / "val"
+    start: int  # fit events recorded before this split was registered
+
+
+@dataclass
 class FitEvent:
     name: str
     cls: str
     supervised: bool
     n_rows: int
     roots: frozenset[int]  # lineage roots of the rows the estimator was fit on
+    scope: _Split | None = None  # innermost split in force when the fit ran
     flagged: bool = False
 
 
@@ -66,7 +74,8 @@ class ProvenanceTracker:
     """Context manager recording fits, row lineage and split membership for instrumented estimators."""
 
     def __init__(self):
-        self.labels: dict[int, set[str]] = {}  # lineage root -> {"train", "test", ...}
+        self.splits: list[_Split] = []  # current chain: outermost split first, each nested in the one before
+        self.seen: set[int] = set()  # every root that any split has covered
         self.source: dict[int, int] = {}  # output-row hash -> input-row hash
         self.events: list[FitEvent] = []
         self.findings: list[Finding] = []
@@ -113,7 +122,8 @@ class ProvenanceTracker:
             f"{cls}#{len(self.events)}", cls, y is not None, len(hashes), frozenset(self.root(h) for h in hashes)
         )
         self.events.append(event)
-        if self.splits_registered:
+        if self.splits:
+            event.scope = self.splits[-1]
             self._check_event(event)
 
     def _on_transform(self, est, X, out):
@@ -130,48 +140,58 @@ class ProvenanceTracker:
         self.source.update({b: a for a, b in zip(hin, hout, strict=True) if a != b})
 
     def register_split(self, **parts):
-        """register_split(train=X_tr, test=X_te, val=X_va): label rows via lineage roots, then re-check all fits."""
-        for label, arr in parts.items():
-            if arr is not None:
-                for h in row_hashes(arr).tolist():
-                    self.labels.setdefault(self.root(h), set()).add(label)
+        """register_split(train=X_tr, test=X_te, val=X_va): label rows via lineage roots and re-check earlier fits.
+
+        A split of the previous split's training rows is NESTED (train/val inside train/test): both stay in force.
+        Any other split replaces the chain down to the split it is nested in, so sibling CV folds never accuse each
+        other."""
+        roots = {k: {self.root(h) for h in row_hashes(v).tolist()} for k, v in parts.items() if v is not None}
+        everything = set().union(*roots.values())
+        held = {r: label for label, rs in roots.items() if label in HELD_OUT for r in rs}
+        while self.splits and not everything <= self.splits[-1].train:
+            self.splits.pop()
+        parent = self.splits[-1] if self.splits else None
+        split = _Split(roots.get("train", set()), held, len(self.events))
+        self.splits.append(split)
         self.splits_registered += 1
-        for event in self.events:
-            self._check_event(event)
+        for event in self.events:  # fits that ran before this split, under its parent (or before any related split)
+            if event.scope is parent if parent else event.scope is None or not event.roots & self.seen:
+                self._check_event(event)
+        self.seen |= everything
 
     def _check_event(self, ev: FitEvent):
         if ev.flagged:
             return
-        held, ambiguous = set(), 0
-        for r in ev.roots:
-            lab = self.labels.get(r)
-            if not lab:
-                continue
-            if lab <= HELD_OUT:
-                held.add(r)
-            elif "train" in lab and len(lab) > 1:  # identical row present in train AND held-out
-                ambiguous += 1
+        held, ambiguous, outer = {}, 0, False
+        for depth, split in enumerate(self.splits):
+            both = ev.roots & split.held.keys() & split.train  # identical row on both sides: cannot be attributed
+            only = ev.roots & split.held.keys() - split.train
+            ambiguous += len(both)
+            held.update({r: split.held[r] for r in only})
+            outer |= depth == 0 and bool(only)
         if not held:
             return
         ev.flagged = True
         cat = category_of(ev.cls) or "preproc"
-        which = "/".join(sorted({lab for r in held for lab in self.labels[r]}))
+        which = "/".join(sorted(set(held.values())))
         msg = (
             f"{ev.cls} was fit on {ev.n_rows} rows; {len(held)} distinct rows ({len(held) / len(ev.roots):.0%}) "
-            f"were later assigned to {which}. Held-out data influenced the fitted state."
+            f"are assigned to {which}. Held-out data influenced the fitted state."
         )
         if ambiguous:
-            msg += (
-                f" ({ambiguous} additional fit rows are exact duplicates present in both train and test; not counted.)"
-            )
+            msg += f" ({ambiguous} fit rows are exact duplicates present on both sides of a split; not counted.)"
         if ev.supervised:
             msg += " Supervised fit: the target was available."
+        severity = SEVERITY[cat] + (ev.supervised and cat == "preproc")
+        if not outer:  # only an inner (validation) split is involved
+            severity = min(severity, 3)
+            msg += " Only a nested split is affected: this is fine if it is the final refit after model selection."
         self.findings.append(
             Finding(
                 LAYER,
                 ev.name,
                 "fit-contamination",
-                SEVERITY[cat] + (ev.supervised and cat == "preproc"),
+                severity,
                 msg,
                 "Fit on the training rows only (split first), or fit inside a Pipeline within each fold.",
             )

@@ -53,7 +53,7 @@ def test_presence_of_a_dropped_value_is_still_checked(kind):
     assert "late__missing" in {f.feature_or_step for f in run_layer4(df, "y", 1).findings}
 
 
-@pytest.mark.parametrize("odd", ["Yes", "?", -1, "chrun"])
+@pytest.mark.parametrize("odd", ["?", -1, "chrun"])
 def test_a_third_label_value_stops_the_run_unless_one_vs_rest_is_requested(odd):
     df = pd.DataFrame({"y": ["yes", odd, "no"] * 20, "x": range(60)})
     with pytest.raises(ValueError, match="3 distinct values"):

@@ -27,19 +27,21 @@ FAMILY = {
     "stale-join": "pit",
     "unmatched-value": "pit",
     "missing-joined-value": "pit",
+    "unverified-training-rows": "pit",
     "labels-missing-from-training-set": "pit",
     "backfill-leakage": "backfill",
     "online-offline-skew": "skew",
-    "train-test-too-similar": "split-similarity",
-    "train-test-shift": "shift",
+    "duplicate-rows": "duplicates",
     "post-period-feature": "post-period",
     "group-leakage": "group",
 }
 
 
 def _norm(finding: Finding) -> str:
-    # Layer 1 labels steps "StandardScaler@L12", Layer 2 "StandardScaler#0": compare on the class name.
-    return re.split(r"[@#( ]", finding.feature_or_step.lower())[0]
+    """Merge key. Only Layers 1 and 2 add a position suffix ("StandardScaler@L12", "StandardScaler#0") to a step
+    name; anything else is a column or feature name and must be kept whole."""
+    name = finding.feature_or_step
+    return re.sub(r"(@L\d+|#\d+)$", "", name) if finding.layer in (1, 2) else name
 
 
 def _merge(findings):

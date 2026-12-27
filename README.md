@@ -14,11 +14,14 @@ of a verdict.
 ```
 $ leakdetect data/titanic_seaborn.csv --target survived --positive 1
 # Leakage report
-**1 finding(s)** after de-duplication (3 raw), max severity **5/5**. Layers run: [4].
+**2 finding(s)** after de-duplication (4 raw), max severity **5/5**. Layers run: [4].
 
 ## [5/5] alive_yes — single-feature-predictive-power + high-mutual-information + perfect-separation-rule
 **Evidence:** 'alive_yes' alone reaches CV AUC 1.000 (monotone 1.000, depth-2 tree 1.000); full 5-fold random forest AUC is 1.000. …
 **Fix:** Check whether 'alive_yes' is observable before the label exists. Drop it, or refit and report metrics without it.
+
+## [3/5] rows — duplicate-rows
+…
 ```
 (`alive` in this copy of the Titanic data is a literal copy of the target. Evidence line shortened here.)
 
@@ -28,6 +31,7 @@ pip install git+https://github.com/anishitagi-droid/leakdetect       # or: git c
 leakdetect data.csv --target y --positive 1 --drop row_id            # dataset checks (Layer 4)
 leakdetect data.csv --target y --positive 1 --group patient_id       # + entity leakage
 leakdetect data.csv --target y --positive 1 --script train.py        # + static check of the modelling script (Layer 1)
+leakdetect data.csv --target y --positive 1 --post-period closed_at  # + columns you know are filled in afterwards
 ```
 Exit status is 1 when a finding reaches `--fail-severity` (default 4), so it can gate CI. Severity 4+ is reserved for
 near-deterministic evidence; merely strong features are severity 3 ("review"), so use `--fail-severity 3` to be strict
@@ -40,10 +44,10 @@ data is not stored here), then `python demo/run_aer.py report` and `python demo/
 ## The four layers
 | Layer | Detects | Input |
 |---|---|---|
-| 1 Static | fit / selection / encoding / oversampling before the split, CV leakage, fit on test data; follows local functions and methods | Python source, step list, sklearn Pipeline |
+| 1 Static | fit / selection / encoding / oversampling before the split, CV leakage, fit on test data; follows local functions and methods. `analyze_steps` / `analyze_pipeline` take a step list or sklearn Pipeline | Python source, step list, sklearn Pipeline |
 | 2 Runtime | contaminated fits via row-level lineage, exact and near-duplicate rows across splits | instrumented estimators inside `with ProvenanceTracker()` |
 | 3 Point-in-time | wrong as-of joins, backfill leakage, online/offline skew in feature stores | label, feature and training-set tables |
-| 4 Statistical | single-feature predictors, high mutual information, perfect-separation rules, too-similar splits, entity leakage, and how far AUC falls without the flagged features | any CSV (NaNs and strings handled) |
+| 4 Statistical | single-feature predictors, high mutual information, perfect-separation rules, duplicate rows, declared post-period columns, entity leakage, and how far AUC falls without the flagged features | any CSV (NaNs and strings handled) |
 
 ## What it found (all numbers measured in this repo)
 | dataset | finding | evidence |
@@ -51,7 +55,7 @@ data is not stored here), then `python demo/run_aer.py report` and `python demo/
 | AER credit cards (1,319 x 11) | `expenditure`, `share` are post-outcome | RF AUC 0.994 -> 0.836 without them (10-seed mean; the tool's own single-seed estimate: 0.995 -> 0.829); `expenditure` is 0 for all 296 rejected rows |
 | Titanic (891 x 15, raw CSV) | `alive` is a copy of the target (sev 5/4/3) | AUC 1.000 -> 0.859 without it; the next-best feature (AUC 0.78) is correctly not flagged |
 | Parkinson's speech (252 x 750) | one severity-3 review item (`std_8th_delta`, a clean tail, AUC 0.77: probably a legitimately strong feature); the static check flags selection-before-split | 14 s runtime. The flagged bug costs +1.1pp (SE 0.4) on real labels but **+10.3pp on shuffled labels** (0.592 vs 0.489 honest) |
-| Orthodont, ChickWeight, VerbAgg (repeated measures) | 100% of test rows share an entity with train under a random split, yet random-vs-grouped AUC gaps are -0.024, +0.005, -0.002: nothing flagged, correctly | a synthetic memorisable-subjects control **is** flagged (random 0.891 vs grouped 0.419); 0 of 10 shuffled-id controls are |
+| Orthodont, ChickWeight, VerbAgg (repeated measures) | 100% of test rows share an entity with train under a random split, yet random-vs-grouped AUC gaps are -0.024, +0.005, -0.002: nothing flagged, correctly | a synthetic memorisable-subjects control **is** flagged (random 0.899 vs grouped 0.445); 0 of 10 shuffled-id controls are |
 | Stocks, real prices | forward as-of join bug (sev 5, both features) | AUC 0.505 with the correct join vs 0.959 with the bug (the bug is injected; the prices are real) |
 
 On AER the same kind of pipeline bug costs only +0.1pp (n >> p), so a static finding is not automatically a large effect.
@@ -67,28 +71,23 @@ On AER the same kind of pipeline bug costs only +0.1pp (n >> p), so a static fin
   against controls where the right answer is known (shuffled labels, shuffled entity ids, pure noise).
 * **Safe instrumentation.** Instrumented estimators are exact no-ops outside a tracker context; an early version kept state
   in a hidden global (found in review, fixed).
-* **Fast paths are checked against references.** The vectorised KS test equals `scipy.stats.ks_2samp`, including heavy
-  ties; Layer 4 on 252 x 750 went from 139 s to 14 s.
+## Validation and limits
+Tests run in CI on Python 3.11-3.13 with the latest and the oldest supported dependencies. `benchmarks/` holds label
+formats and short scripts with known answers. The planted leaks are synthetic and mostly strong, and the code was fixed
+against `label_benchmark.py` and `script_benchmark.py`, so their scores are not accuracy estimates.
+`script_holdout.py` was not tuned against: 7/10 leaky and 6/6 clean scripts when written.
 
-## Testing
-121 tests, run in CI on Python 3.11-3.13 with the latest dependencies and on the oldest supported ones
-(pandas 2.2.3, scikit-learn 1.5.2, numpy 1.26.4, scipy 1.13.1, networkx 3.3). Beyond unit tests, bugs were injected one at
-a time to check the suite catches them (mutation checks: 14/14, 12/12 and 9/9 killed on green baselines), and the demo output
-is diffed against a saved baseline after refactors. `REVIEW.md` is the engineering log: every defect found, how, and the fix,
-including two of my own mistakes. The suite takes about 90 s on one CPU because forest fits dominate.
-
-Label-format and script benchmarks with known answers live in `benchmarks/`; results, including what still fails, are
-in [`TEST_LOG.md`](TEST_LOG.md).
-
-## Limits
-* Findings are evidence for review, not proof. Layer 4 cannot tell a leak from a legitimately dominant feature.
-* Entity leakage is detected only through its effect on AUC (`--group`), and the only case where it fires is a synthetic
-  positive control: on three real repeated-measures datasets it reports overlap but no inflation. It flags a gap >= 0.03
-  and > 3 SE; at 60 subjects x 6 rows, gaps of about 0.05 were not flagged. Binary targets only. Layer 2 still finds only
-  exact or near-identical rows. The Parkinson's file has no subject id.
-* Layer 1 is straight-line analysis of recognised class names; Layer 2 needs instrumented estimators.
-* Layer 3 has only been run on tables built for the demos (a synthetic AER store, stocks); not against Feast or Tecton.
-* Layer 4's descriptive checks run on a median-imputed copy of the full data (a diagnostic, not an evaluation).
+* Findings are evidence for review, not proof. Cleanly separable data (iris petals) fails like a leak; declare what you
+  know with `--post-period`.
+* Missed: leaks that need two columns together (XOR, sum), and labels copied with about 15% noise. A label copy with 5%
+  noise is usually only severity 3.
+* Text and date columns are checked for presence only; values such as IDs that encode the label are not parsed.
+* Static analysis is straight-line. It does not see splits made by slicing, selection by pandas `corrwith`, or tuning
+  against the test set.
+* Entity leakage is detected only through its effect on AUC (`--group`); the only case where it fires is a synthetic
+  control. Binary / one-vs-rest targets only.
+* Runtime tracking needs instrumented estimators and matches identical or near-identical rows only.
+* Point-in-time checks have only been run on tables built for the demos, not against Feast or Tecton.
 
 ## How this was built
 Led by Anish Itagi and implemented by Claude (Anthropic): the four-layer architecture, every module and method in
@@ -96,12 +95,10 @@ Led by Anish Itagi and implemented by Claude (Anthropic): the four-layer archite
 
 * **Set the problem and the standard.** He brought the problem (multi-stage pipeline leakage and feature-store leakage) and
   the starting brief, and from the first request asked what had *actually been found*, not whether it was finished. That
-  rule is why the project has controls (shuffled labels and ids, pure noise), measured impact and a mutation-checked suite
-  instead of claimed coverage.
-* **Commissioned the three review rounds that shaped the code** (all written up in `REVIEW.md`): a line-by-line
-  senior-engineer review (8 defects, dead and wasteful code removed, Layer 3 35-75x faster); a clean-install and
-  new-dataset pass (7 defects, including a crash on missing values, 139 s -> 14 s on wide data and 42 false flags on pure
-  noise); and a fuzzing and feature round (4 crashes fixed, the drop-impact estimate and the entity-leakage check).
+  rule is why the project has controls (shuffled labels and ids, pure noise) and measured impact instead of claimed
+  coverage.
+* **Commissioned the review rounds that shaped the code**: line-by-line review, clean-install and new-dataset passes,
+  fuzzing, and labelled benchmarks. The defects and fixes are in the git history.
 * **Steered what was built and tested:** the dataset focus (AER first), validation on additional real datasets, and a
   requirement that new features be "simple yet technical".
 * **Decided what to publish and how** (public repository, CI, packaging for interviewers and professors), and owns and
@@ -113,5 +110,5 @@ The commit history groups one build into logical steps; it is not a record of ca
 
 ## Layout
 `leakdetect/` the package (one module per layer, plus `aggregator.py` and the CLI) · `tests/` · `demo/` runnable examples
-and the leaky/clean scripts used for Layer 1 · `data/` checksummed fetch script and dataset provenance · `REVIEW.md`
-engineering log · MIT licensed.
+and the leaky/clean scripts used for Layer 1 · `benchmarks/` known-answer checks · `data/` checksummed fetch script and
+dataset provenance · MIT licensed.

@@ -4,7 +4,7 @@ Works on any static tabular dataset. Sub-checks:
   1. single-feature predictive power: CV AUC of a monotone scorer and of a depth-2 tree, per feature
   2. high mutual information: a feature carrying >= `mi_ratio` of the target's entropy
   3. perfect-separation rule: depth-1 stump with a large, 100%-pure side that chance cannot explain
-  4. train/test similarity: permutation test on the mean KS statistic
+  4. duplicate rows, which a random split would put on both sides
   5. post-period feature check (needs caller-supplied metadata; otherwise skipped)
   6. entity leakage (needs a group column): AUC under random vs entity-grouped folds
 
@@ -31,6 +31,7 @@ from sklearn.tree import DecisionTreeClassifier
 from .schema import Finding, LayerResult
 
 LAYER = 4
+LOW_DIM_COLS = 8  # at or below this width, identical rows are weak evidence of repeated entities
 MAX_LEVELS = 50  # categorical columns with more levels are dropped (IDs, free text, names)
 MIN_ROWS = 20  # below this, cross-validation and nearest-neighbour MI estimates are meaningless
 MAX_TARGET_VALUES = 20  # a numeric target with more distinct values is a regression target, not a class label
@@ -40,53 +41,61 @@ def _strip(v):
     return v.strip() if isinstance(v, str) else v
 
 
-def prepare_xy(df: pd.DataFrame, target: str, positive, drop_cols=(), max_levels=MAX_LEVELS, one_vs_rest=False):
-    """Returns (X, y, notes): a NaN-free float matrix, a 0/1 target, and a note for every transformation applied."""
-    if df.columns.duplicated().any():
-        raise ValueError(f"duplicate column names: {sorted(set(df.columns[df.columns.duplicated()]))}")
-    if df[target].isna().any():
-        raise ValueError(f"target '{target}' contains missing values; drop or fill those rows first")
-    raw = df[target].astype(object)  # categoricals with different category sets cannot be compared
-    labels, positive = raw.map(_strip).infer_objects(), _strip(positive)
-    stripped = int((raw.map(_strip) != raw).sum())
-    df = df.assign(**{target: labels})
-    if positive not in set(df[target]):
-        raise ValueError(f"positive label {positive!r} not in target values {sorted(map(str, df[target].unique()))}")
-    values = df[target].unique()
-    if (
-        len(values) > MAX_TARGET_VALUES
-        and pd.api.types.is_numeric_dtype(df[target])
-        and not pd.api.types.is_bool_dtype(df[target])
-    ):
+def _binary_target(labels, positive, one_vs_rest):
+    """(0/1 array, notes). Raises on anything that would silently turn a dirty label into a negative."""
+    name = labels.name
+    raw = labels.astype(object)  # categoricals with different category sets cannot be compared
+    labels, positive = raw.map(_strip), _strip(positive)
+    if labels.isna().any() or labels.eq("").any():
+        raise ValueError(f"target '{name}' contains missing values; drop or fill those rows first")
+    values = labels.unique()
+    if positive not in set(values):
+        raise ValueError(f"positive label {positive!r} not in target values {sorted(map(str, values))}")
+    norm = str(positive).casefold()
+    near = sorted(repr(v) for v in values if v != positive and str(v).casefold() == norm)
+    if near:
+        raise ValueError(f"the positive label {positive!r} is also spelled {near} in '{name}'; make it consistent")
+    numeric = labels.infer_objects()
+    continuous = pd.api.types.is_numeric_dtype(numeric) and not pd.api.types.is_bool_dtype(numeric)
+    if len(values) > MAX_TARGET_VALUES and continuous:
         raise ValueError(
-            f"target '{target}' has {len(values)} distinct numeric values and looks continuous; "
+            f"target '{name}' has {len(values)} distinct numeric values and looks continuous; "
             "only binary / one-vs-rest targets are supported, so threshold it into classes first"
         )
-    y = (df[target] == positive).astype(int).to_numpy()
+    if len(values) > 2 and not one_vs_rest:
+        counts = labels.value_counts().head(10)
+        shown = ", ".join(f"{k!r}: {v}" for k, v in zip(counts.index.tolist(), counts.tolist(), strict=True))
+        raise ValueError(
+            f"target '{name}' has {len(values)} distinct values ({shown}). Clean typos / unknown markers / mixed "
+            "spellings, or pass one_vs_rest=True (--one-vs-rest) if these really are separate classes"
+        )
+    y = (labels == positive).astype(int).to_numpy()
     if y.min() == y.max():
         raise ValueError("target has a single class; nothing to predict")
     if np.bincount(y).min() < 2:
         raise ValueError("the smaller class has fewer than 2 rows; it cannot be cross-validated")
-    if len(values) > 2 and not one_vs_rest:
-        counts = df[target].value_counts().head(10)
-        shown = ", ".join(f"{k!r}: {v}" for k, v in zip(counts.index.tolist(), counts.tolist(), strict=True))
-        raise ValueError(
-            f"target '{target}' has {len(values)} distinct values ({shown}). Clean typos / unknown markers / mixed "
-            "spellings, or pass one_vs_rest=True (--one-vs-rest) if these really are separate classes"
-        )
-    X, notes = df.drop(columns=[target, *drop_cols], errors="ignore"), []
-    if stripped:
-        notes.append(f"WARNING: trimmed leading/trailing spaces from {stripped} target value(s)")
-    if len(values) > 2:
-        notes.append(
-            f"WARNING: target has {len(values)} classes; only '{positive}' vs the rest was checked. "
-            "A leak that separates two other classes can be missed: run once per class"
-        )
+    stripped = int((labels != raw).sum())
+    return y, [f"WARNING: trimmed leading/trailing spaces from {stripped} target value(s)"] if stripped else []
 
-    num = X.select_dtypes(include=["number", "bool"])
-    n_inf = int(np.isinf(num.astype(float)).sum().sum())
-    if n_inf:
-        num = num.astype(float).replace([np.inf, -np.inf], np.nan)
+
+def _unique_names(columns):
+    """Generated names (dummies, `__missing` flags) can equal a real column name: suffix the later ones."""
+    taken, out = set(), []
+    for name in map(str, columns):
+        new, k = name, 2
+        while new in taken:
+            new, k = f"{name}_{k}", k + 1
+        taken.add(new)
+        out.append(new)
+    return out
+
+
+def _encode(X, max_levels):
+    """(NaN-free float matrix, notes): a note for every column dropped, imputed or flagged."""
+    notes = []
+    num = X.select_dtypes(include=["number", "bool"]).astype(float)
+    if n_inf := int(np.isinf(num).sum().sum()):
+        num = num.replace([np.inf, -np.inf], np.nan)
         notes.append(f"treated {n_inf} infinite value(s) as missing")
     when = [c for c in X.columns if is_datetime64_any_dtype(X[c]) or is_timedelta64_dtype(X[c])]
     cat = X.drop(columns=[*num.columns, *when]).astype("object")
@@ -99,15 +108,16 @@ def prepare_xy(df: pd.DataFrame, target: str, positive, drop_cols=(), max_levels
     ):
         if cols:
             notes.append(f"dropped {len(cols)} column(s), {why}: {cols[:8]}")
-    num, cat = num.drop(columns=all_nan).astype(float), cat.drop(columns=wide).fillna("__missing__")
-    missing = [c for c in num if num[c].isna().any()]
-    # WHETHER a dropped text / date value is present can leak the label (a cancellation date, a closure reason)
-    # With two or more levels, "missing" has no single column of its own (get_dummies may even drop it as the baseline)
-    gappy = [c for c in cat if c not in wide and X[c].isna().any() and X[c].nunique() > 1]
+    num, cat = num.drop(columns=all_nan), cat.drop(columns=wide)
+    # WHETHER a text / date value is present can leak the label. With two or more levels "missing" has no column of
+    # its own (get_dummies may even make it the baseline), so it gets one.
+    gappy = [c for c in cat if X[c].isna().any() and X[c].nunique() > 1]
+    cat = cat.fillna("__missing__")
     absent = X[[*when, *wide, *gappy]].isna()
     absent = absent.loc[:, absent.any() & ~absent.all()].astype(float).add_suffix("__missing")
     if absent.shape[1]:
         notes.append(f"added missing-value indicators for text / date column(s): {list(absent.columns)[:8]}")
+    missing = [c for c in num if num[c].isna().any()]
     if missing:
         notes.append(
             f"median-imputed {len(missing)} numeric column(s) and added `<col>__missing` indicators: {missing[:8]}"
@@ -119,9 +129,21 @@ def prepare_xy(df: pd.DataFrame, target: str, positive, drop_cols=(), max_levels
         pd.get_dummies(cat, drop_first=True, dtype=float) if cat.shape[1] else cat,
     ]
     features = pd.concat(parts, axis=1).reset_index(drop=True)
+    features.columns = _unique_names(features.columns)
     if features.shape[1] == 0:
         raise ValueError("no usable feature columns left" + (f": {'; '.join(notes)}" if notes else ""))
-    return features, y, notes
+    return features, notes
+
+
+def prepare_xy(df: pd.DataFrame, target: str, positive, drop_cols=(), max_levels=MAX_LEVELS, one_vs_rest=False):
+    """Returns (X, y, notes): a NaN-free float matrix, a 0/1 target, and a note for every transformation applied."""
+    if df.columns.duplicated().any():
+        raise ValueError(f"duplicate column names: {sorted(set(df.columns[df.columns.duplicated()]))}")
+    if unknown := [c for c in (target, *drop_cols) if c not in df.columns]:
+        raise ValueError(f"column(s) not in the data: {unknown}")
+    y, target_notes = _binary_target(df[target], positive, one_vs_rest)
+    features, notes = _encode(df.drop(columns=[target, *drop_cols]), max_levels)
+    return features, y, target_notes + notes
 
 
 def _folds(y, seed):
@@ -279,75 +301,23 @@ def perfect_separation(X, y, min_support=0.10, alpha=0.01, strong_coverage=0.9):
     return findings
 
 
-def _ks_prepare(P):
-    """Sort every column once. `last_of_tie` marks where a tie block ends: the ECDF gap is only evaluated there."""
-    order = np.argsort(P, axis=0, kind="stable")
-    sorted_vals = np.take_along_axis(P, order, axis=0)
-    return order, np.vstack([sorted_vals[1:] != sorted_vals[:-1], np.ones((1, P.shape[1]), bool)])
-
-
-def _ks_per_column(in_a, order, last_of_tie, na, nb):
-    """Exact two-sample KS statistic for every column at once (== scipy ks_2samp's statistic)."""
-    a = in_a[order]
-    gap = np.abs(np.cumsum(a, axis=0) / na - np.cumsum(~a, axis=0) / nb)
-    return np.where(last_of_tie, gap, 0.0).max(axis=0)
-
-
-def split_similarity_check(X_train, X_test, n_perm=300, seed=0, alpha=0.01):
-    """Mean per-feature KS stat of the actual split vs. random re-splits of the pooled data.
-    Observed far BELOW the permutation distribution -> train/test too similar (contamination).
-    Observed far ABOVE -> covariate shift (not leakage, reported as informational)."""
-    num = [c for c in X_train.columns if X_train[c].nunique() > 2]
-    if not num:
-        return [], {"skipped": "no non-binary numeric features"}
-    P = np.vstack([X_train[num].to_numpy(), X_test[num].to_numpy()])
-    na, nb = len(X_train), len(X_test)
-    order, last_of_tie = _ks_prepare(P)
-
-    def mean_ks(in_a):
-        return _ks_per_column(in_a, order, last_of_tie, na, nb).mean()
-
-    obs_mask = np.arange(len(P)) < na
-    obs = mean_ks(obs_mask)
-    rng = np.random.default_rng(seed)
-    perm = np.array([mean_ks(rng.permutation(obs_mask)) for _ in range(n_perm)])
-    p_low = (np.sum(perm <= obs) + 1) / (n_perm + 1)
-    p_high = (np.sum(perm >= obs) + 1) / (n_perm + 1)
-    info = {
-        "observed_mean_ks": float(obs),
-        "perm_mean": float(perm.mean()),
-        "perm_sd": float(perm.std()),
-        "p_too_similar": float(p_low),
-        "p_shifted": float(p_high),
-        "n_perm": n_perm,
-    }
-    out = []
-    if p_low < alpha:
-        out.append(
-            Finding(
-                LAYER,
-                "train/test split",
-                "train-test-too-similar",
-                4,
-                f"Mean KS {obs:.4f} is lower than {1 - p_low:.1%} of random re-splits "
-                f"(perm mean {perm.mean():.4f}, p={p_low:.4f}). Possible duplicated or "
-                f"leaked rows across the split.",
-                "Run duplicate detection across splits.",
-            )
+def duplicate_rows(df):
+    """Identical rows (features and target) land on both sides of almost any random split."""
+    copies = int(df.duplicated(keep=False).sum())
+    if not copies:
+        return []
+    share = copies / len(df)
+    return [
+        Finding(
+            LAYER,
+            "rows",
+            "duplicate-rows",
+            3 if share > 0.05 and df.shape[1] > LOW_DIM_COLS else 2,
+            f"{copies} of {len(df)} rows ({share:.1%}) are identical to another row on {df.shape[1]} columns. With "
+            f"few or coarse columns, different entities can look identical.",
+            "Deduplicate before splitting, or split by entity.",
         )
-    if p_high < alpha:
-        out.append(
-            Finding(
-                LAYER,
-                "train/test split",
-                "train-test-shift",
-                2,
-                f"Mean KS {obs:.4f} exceeds {1 - p_high:.1%} of random re-splits (p={p_high:.4f}). "
-                f"This is covariate shift (non-random split), not leakage per se.",
-                "Confirm the split is intentional (e.g. temporal).",
-            )
-        )
-    return out, info
+    ]
 
 
 def _material_gap(gap, se, min_gap):
@@ -434,7 +404,6 @@ def run_layer4(
     positive,
     drop_cols=(),
     feature_metadata=None,
-    test_size=0.25,
     seed=0,
     auc_threshold=0.95,
     mi_ratio=0.5,
@@ -453,10 +422,8 @@ def run_layer4(
     res = LayerResult(LAYER, "ok", notes=notes)
     f1, tbl, full = single_feature_power(X, y, auc_threshold, seed)
     f2, mi_tbl = high_mutual_information(X, y, mi_ratio, seed)
-    Xtr, Xte = train_test_split(X, test_size=test_size, random_state=seed, stratify=y)
-    f4, ks_info = split_similarity_check(Xtr, Xte, seed=seed)
-    res.findings += f1 + f2 + perfect_separation(X, y) + f4
-    res.extras = {"single_feature": tbl, "mutual_information": mi_tbl, "ks": ks_info, "full_model_auc": full}
+    res.findings += f1 + f2 + perfect_separation(X, y) + duplicate_rows(df.drop(columns=[*ignored]))
+    res.extras = {"single_feature": tbl, "mutual_information": mi_tbl, "full_model_auc": full}
     if feature_metadata is None:
         res.notes.append(
             "post-period feature check SKIPPED: no feature_metadata supplied "

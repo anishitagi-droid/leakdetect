@@ -60,12 +60,16 @@ class _Builder(ast.NodeVisitor):
         defs = (ast.FunctionDef, ast.AsyncFunctionDef)
         self.funcs = {n.name: n for n in tree.body if isinstance(n, defs)}
         self.scale_names, self.prep_modules = {}, set()  # local alias -> function; aliases of sklearn.preprocessing
+        self.numpy_names = set()  # min / max imported from numpy; the builtins are not data statistics
+        self.parts = None  # per-element sources when the last inlined function returned a tuple
         for n in ast.walk(tree):
             if not isinstance(n, ast.ImportFrom):
                 continue
             for a in n.names:
                 if n.module == "sklearn.preprocessing" and a.name in SCALE_FUNCS:
                     self.scale_names[a.asname or a.name] = a.name
+                elif n.module == "numpy":
+                    self.numpy_names.add(a.asname or a.name)
                 elif n.module == "sklearn" and a.name == "preprocessing":
                     self.prep_modules.add(a.asname or a.name)
         self.methods = {
@@ -136,36 +140,45 @@ class _Builder(ast.NodeVisitor):
         recv_srcs = self._expr(recv) if recv is not None else set()
         cls = self._recv_class(recv) if recv is not None else None
         if (cls, fname) in self.methods:
-            return self._inline(self.methods[cls, fname], arg_list, kw_map, ln, bound=recv_srcs)
+            return self._inline(self.methods[cls, fname], arg_list, kw_map, ln, bound=recv_srcs, cls=cls)
+        out = self._sklearn_node(node, fname, cls, recv, args)
+        if out is None:
+            out = self._scale_node(node, args) or self._stat_node(node, fname, recv, args | recv_srcs)
+        return out or args | recv_srcs
 
+    def _sklearn_node(self, node, fname, cls, recv, args):
+        """Node for a split, cross-validation or estimator fit call, else None."""
+        ln = node.lineno
         if fname == "train_test_split":
             return self._node("split", args, ln, name=fname)
         if fname in CV_FUNCS:
             return self._node("cv_eval", args, ln, name=fname)
-        if recv is not None and fname == "split" and cls in CV_SPLITTERS:
+        if recv is None:
+            return None
+        if fname == "split" and cls in CV_SPLITTERS:
             return self._node("cv_split", args, ln, name=f"{cls}.split")
-        if recv is not None and fname == "fit" and cls in SEARCH_CV:
+        if fname == "fit" and cls in SEARCH_CV:
             return self._node("cv_eval", args, ln, name=f"{cls}.fit")
-        if recv is not None and fname in FIT_KINDS and (out := self._fit_call(node, fname, cls, recv, args)):
-            return out
-        if (func := self._scale_func(node.func)) and not self._row_wise(node):
-            name = f"sklearn.preprocessing.{func}"
-            attrs = {"cls": func, "category": "preproc", "in_cv_loop": self.loop_depth > 0, "supervised": False}
-            return self._node("fit_transform", args, ln, name=name, **attrs)
+        return self._fit_call(node, fname, cls, recv, args) if fname in FIT_KINDS else None
+
+    def _scale_node(self, node, args):
+        func = self._scale_func(node.func)
+        if not func or self._row_wise(node):
+            return None
+        name = f"sklearn.preprocessing.{func}"
+        attrs = {"cls": func, "category": "preproc", "in_cv_loop": self.loop_depth > 0, "supervised": False}
+        return self._node("fit_transform", args, node.lineno, name=name, **attrs)
+
+    def _stat_node(self, node, fname, recv, srcs):
+        """Node for a pandas / numpy statistic over rows, else None."""
         stat = fname
         if fname in AGG_METHODS and recv is not None and node.args and isinstance(node.args[0], ast.Constant):
             stat = node.args[0].value
-        if stat in STAT_FUNCS and not self._row_wise(node):
-            return self._node(
-                "stat",
-                args | recv_srcs,
-                ln,
-                name=f"pandas/numpy .{stat}()",
-                cls=f".{stat}()",
-                category="preproc",
-                flow_only=True,
-            )
-        return args | recv_srcs
+        builtin = recv is None and stat in ("min", "max") and stat not in self.numpy_names
+        if stat not in STAT_FUNCS or builtin or self._row_wise(node):
+            return None
+        attrs = {"name": f"pandas/numpy .{stat}()", "cls": f".{stat}()", "category": "preproc", "flow_only": True}
+        return self._node("stat", srcs, node.lineno, **attrs)
 
     def _scale_func(self, f):
         if isinstance(f, ast.Name):
@@ -202,21 +215,23 @@ class _Builder(ast.NodeVisitor):
             self._assign(recv.id, out, node.lineno)
         return out
 
-    def _inline(self, fdef, arg_list, kw_map, ln, bound=None):
+    def _inline(self, fdef, arg_list, kw_map, ln, bound=None, cls=None):
         """Analyse a local function/method body at its call site, binding parameters to the arguments."""
         if len(self.ret_stack) >= MAX_INLINE_DEPTH:
             return set().union(*arg_list, *kw_map.values(), bound or set())
         positional = ([bound] if bound is not None else []) + arg_list
-        saved, saved_g = self.cur, self.gcur
+        saved, saved_g, saved_self = self.cur, self.gcur, self.objcls.get("self")
+        self.objcls["self"] = cls  # lets self.other_method() be followed
         self.gcur = saved if saved_g is None else {**saved_g, **saved}
         self.cur = {}
         for i, param in enumerate(a.arg for a in fdef.args.args):
             self._assign(param, positional[i] if i < len(positional) else kw_map.get(param, set()), ln)
-        self.ret_stack.append(set())
+        self.ret_stack.append((set(), None))
         for st in fdef.body:
             self.visit(st)
-        self.cur, self.gcur = saved, saved_g
-        return self.ret_stack.pop()
+        self.cur, self.gcur, self.objcls["self"] = saved, saved_g, saved_self
+        out, self.parts = self.ret_stack.pop()
+        return out
 
     # ---- statements
     def _targets(self, t):
@@ -231,24 +246,40 @@ class _Builder(ast.NodeVisitor):
         return []
 
     def visit_Assign(self, node):
+        self.parts = None
         srcs = self._expr(node.value)
         call = node.value if isinstance(node.value, ast.Call) else None
+        parts = self.parts if call else None  # set if the value is a local helper that returned a tuple
         cls = self._recv_class(call) if call else None
-        is_split = call is not None and self._fname(call.func) == "train_test_split"
         for t in node.targets:
             if isinstance(t, ast.Name):
                 self.objcls[t.id] = cls  # also clears a stale class when the name is rebound
-            if is_split and isinstance(t, (ast.Tuple, ast.List)):
-                for idx, e in enumerate(t.elts):  # outputs alternate train, test, train, test, ...
-                    if isinstance(e, ast.Name):
-                        nid = self._assign(e.id, srcs, node.lineno)
-                        self.g.nodes[nid]["split_part"] = "test" if idx % 2 else "train"
-                continue
-            for name in self._targets(t):
-                # X[col] = ... / X.attr = ... mutates the existing variable
-                is_item = isinstance(t, (ast.Subscript, ast.Attribute))
-                prior = {self.cur[name]} if is_item and name in self.cur else set()
-                self._assign(name, srcs | prior, node.lineno)
+            if not self._unpack(t, call, srcs, parts, node.lineno):
+                self._bind(t, srcs, node.lineno)
+
+    def _unpack(self, t, call, srcs, parts, lineno):
+        """Element-wise assignment for `a, b = split` or `a, b = helper()`. False if neither applies."""
+        if call is None or not isinstance(t, (ast.Tuple, ast.List)):
+            return False
+        # train_test_split called here, or handed straight through by a helper
+        is_split = self._fname(call.func) == "train_test_split" or (
+            bool(srcs) and all(self.g.nodes[s]["kind"] == "split" for s in srcs)
+        )
+        if not is_split and not (parts and len(parts) == len(t.elts)):
+            return False
+        for idx, e in enumerate(t.elts):
+            if isinstance(e, ast.Name):
+                nid = self._assign(e.id, srcs if is_split else parts[idx], lineno)
+                if is_split:  # outputs alternate train, test, train, test, ...
+                    self.g.nodes[nid]["split_part"] = "test" if idx % 2 else "train"
+        return True
+
+    def _bind(self, t, srcs, lineno):
+        # X[col] = ... / X.attr = ... mutates the existing variable
+        is_item = isinstance(t, (ast.Subscript, ast.Attribute))
+        for name in self._targets(t):
+            prior = {self.cur[name]} if is_item and name in self.cur else set()
+            self._assign(name, srcs | prior, lineno)
 
     def visit_AnnAssign(self, node):
         if node.value is not None:
@@ -269,9 +300,14 @@ class _Builder(ast.NodeVisitor):
         self._expr(node.value)
 
     def visit_Return(self, node):
-        srcs = self._expr(node.value) if node.value else set()
+        parts = None
+        if isinstance(node.value, ast.Tuple):  # keep positions, so `train, test = helper()` stays distinct
+            parts = [self._expr(e) for e in node.value.elts]
+            srcs = set().union(*parts)
+        else:
+            srcs = self._expr(node.value) if node.value else set()
         if self.ret_stack:
-            self.ret_stack[-1] |= srcs
+            self.ret_stack[-1] = (self.ret_stack[-1][0] | srcs, parts)
 
     def visit_FunctionDef(self, node):
         """Bodies are analysed only when called (see _inline)."""
