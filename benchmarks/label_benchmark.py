@@ -104,7 +104,7 @@ def run(name, seed):
         for base in LEAKS + HARD + CLEAN:  # map dummy / __missing columns back to the raw column
             if col == base or col.startswith(base + "_"):
                 sev[base] = max(sev.get(base, 0), f.severity)
-        if col.startswith(("train/", "group:")):
+        if " + " in col or col.startswith("group:"):
             sev[col] = f.severity
     return sev, res.notes
 
@@ -126,7 +126,7 @@ def main():
                 runs.append({"error": f"{type(e).__name__}: {e}"})
         ok = [r for r in runs if "error" not in r]
         hits = {c: sum(c in r for r in ok) for c in LEAKS + HARD + CLEAN}
-        other = sorted({k for r in ok for k in r if "/" in k})
+        other = sorted({k for r in ok for k in r if " + " in k or k.startswith("group:")})
         out[name] = {
             "runs": len(ok),
             "errors": [r["error"] for r in runs if "error" in r],
@@ -143,7 +143,7 @@ def main():
             f"{name:24} runs {n}/{args.seeds}  leaks caught {tp}/{pos}  false flags {fp}/{len(neg_cols) * n}"
             f"  hard: {','.join(f'{c}={hits[c]}' for c in HARD)}"
             + (f"  MISSED {missed}" if missed else "")
-            + (f"  split findings {other}" if other else "")
+            + (f"  other findings {other}" if other else "")
             + (f"  ERR {out[name]['errors'][0]}" if out[name]["errors"] else ""),
             flush=True,
         )

@@ -15,7 +15,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
 from sklearn.preprocessing import StandardScaler
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 from leakdetect.aggregator import aggregate, to_json, to_markdown
 from leakdetect.layer1_static import analyze_file
 from leakdetect.layer2_runtime import (
@@ -185,13 +186,13 @@ def measure_impact(X, y):
 def main(out_dir):
     out = Path(out_dir)
     out.mkdir(exist_ok=True, parents=True)
-    df = pd.read_csv("data/CreditCard.csv")
+    df = pd.read_csv(ROOT / "data/CreditCard.csv")
     X, y, _ = prepare_xy(df, "card", "yes", drop_cols=("rownames",))
     print(f"AER: n={len(df)}, features={list(X.columns)}, accept rate={y.mean():.3f}\n")
 
     r4 = run_layer4(df, "card", "yes", drop_cols=("rownames",))
     print(f"[L4] real AER: {len(r4.findings)} findings -> {sorted({f.feature_or_step for f in r4.findings})}")
-    r1_leaky, r1_clean = analyze_file("demo/aer_leaky.py"), analyze_file("demo/aer_clean.py")
+    r1_leaky, r1_clean = analyze_file(str(ROOT / "demo/aer_leaky.py")), analyze_file(str(ROOT / "demo/aer_clean.py"))
     print(f"[L1] leaky script: {len(r1_leaky.findings)} findings | clean script: {len(r1_clean.findings)} findings")
     r2_leaky, r2_clean = run_layer2(X, y)
     r3_naive, r3_clean = run_layer3_synthetic(df, y)

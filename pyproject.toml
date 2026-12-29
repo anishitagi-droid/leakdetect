@@ -39,6 +39,9 @@ line-length = 120
 [tool.ruff.lint]
 select = ["F", "E", "B", "SIM", "C4", "PIE", "RET", "ARG", "UP", "RUF", "PERF"]
 
+[tool.ruff.lint.per-file-ignores]
+"demo/run_*.py" = ["E402"]  # the repo root must be on sys.path before importing leakdetect
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

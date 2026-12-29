@@ -20,7 +20,8 @@ from sklearn.model_selection import cross_val_score, train_test_split
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_aer import rf_auc
 
@@ -41,7 +42,7 @@ def show(title, findings):
 
 def titanic():
     print("== Titanic (raw CSV, 891 rows, NaNs + strings) ==")
-    df = pd.read_csv("data/titanic_seaborn.csv")
+    df = pd.read_csv(ROOT / "data/titanic_seaborn.csv")
     res = run_layer4(df, "survived", 1)
     show("Layer 4", sorted(res.findings, key=lambda f: -f.severity))
     X, y, _ = prepare_xy(df, "survived", 1)
@@ -81,10 +82,13 @@ def selection_inflation(df, shuffled, seeds=range(100), k=20):
 
 def parkinsons():
     print("\n== Parkinson's speech (252 rows x 750 features; p >> n) ==")
-    df = pd.read_csv("data/pd_speech.csv")
+    df = pd.read_csv(ROOT / "data/pd_speech.csv")
     l4 = run_layer4(df, "class", "PD", drop_cols=("rownames",))
     show("Layer 4", l4.findings)
-    l1_leaky, l1_clean = analyze_file("demo/pd_speech_leaky.py"), analyze_file("demo/pd_speech_clean.py")
+    l1_leaky, l1_clean = (
+        analyze_file(str(ROOT / "demo/pd_speech_leaky.py")),
+        analyze_file(str(ROOT / "demo/pd_speech_clean.py")),
+    )
     show("Layer 1 on pd_speech_leaky.py", l1_leaky.findings)
     show("Layer 1 on pd_speech_clean.py", l1_clean.findings)
     print("  measured effect of the flagged bug (balanced accuracy, 100 stratified splits, SelectKBest k=20):")
@@ -96,7 +100,11 @@ def parkinsons():
 
 def stocks():
     print("\n== Stocks: real monthly prices 2000-2010 (5 symbols); look-ahead join bug injected ==")
-    s = pd.read_csv("data/stocks.csv", parse_dates=["date"]).sort_values(["symbol", "date"]).reset_index(drop=True)
+    s = (
+        pd.read_csv(ROOT / "data/stocks.csv", parse_dates=["date"])
+        .sort_values(["symbol", "date"])
+        .reset_index(drop=True)
+    )
     g = s.groupby("symbol").price
     s["ret_1m"], s["mom_3m"] = g.pct_change(1), g.pct_change(3)
     s["label"] = (g.shift(-1) > s.price).astype(int)
@@ -161,9 +169,16 @@ def entity_leakage():
     show("SYNTHETIC positive control (memorisable subjects)", signature, label, subject)
     chick = None
     for name, path, target, positive, group, drop in (
-        ("Orthodont: Sex ~ distance, age", "data/Orthodont.csv", "Sex", "Male", "Subject", ("rownames",)),
-        ("ChickWeight: Diet==1 ~ weight, time", "data/ChickWeight.csv", "Diet", 1, "Chick", ("rownames",)),
-        ("VerbAgg: response ~ person + item covariates", "data/VerbAgg.csv", "r2", "Y", "id", ("rownames", "resp")),
+        ("Orthodont: Sex ~ distance, age", ROOT / "data/Orthodont.csv", "Sex", "Male", "Subject", ("rownames",)),
+        ("ChickWeight: Diet==1 ~ weight, time", ROOT / "data/ChickWeight.csv", "Diet", 1, "Chick", ("rownames",)),
+        (
+            "VerbAgg: response ~ person + item covariates",
+            ROOT / "data/VerbAgg.csv",
+            "r2",
+            "Y",
+            "id",
+            ("rownames", "resp"),
+        ),
     ):
         df = pd.read_csv(path)
         X, y, _ = prepare_xy(df, target, positive, drop_cols=(*drop, group), one_vs_rest=True)

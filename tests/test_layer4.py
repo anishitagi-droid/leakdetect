@@ -185,7 +185,7 @@ def test_impact_reports_how_far_auc_falls_without_the_flagged_feature():
     assert any("Removing ['leak']" in n for n in res.notes)
 
 
-def test_no_impact_estimate_when_nothing_is_flagged_at_severity_4():
+def test_no_impact_estimate_when_nothing_is_flagged():
     res = run_layer4(_frame(), "y", 1)
     assert "impact" not in res.extras and not any("Removing" in n for n in res.notes)
 

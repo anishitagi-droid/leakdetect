@@ -28,6 +28,8 @@ FAMILY = {
     "unmatched-value": "pit",
     "missing-joined-value": "pit",
     "unverified-training-rows": "pit",
+    "two-column-leak": "two-column",
+    "test-set-reuse": "test-reuse",
     "labels-missing-from-training-set": "pit",
     "backfill-leakage": "backfill",
     "online-offline-skew": "skew",

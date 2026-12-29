@@ -20,6 +20,7 @@ KNOWN LIMITATIONS (a clean result is not proof of a clean pipeline):
 from __future__ import annotations
 
 import ast
+import copy
 from functools import partial
 from pathlib import Path
 
@@ -33,7 +34,9 @@ MAX_INLINE_DEPTH = 8
 FIT_KINDS = {"fit", "fit_transform", "fit_resample"}
 FIT_OR_STAT = FIT_KINDS | {"stat"}
 CAT_FIT = ("preproc", "selection", "target_encoding", "oversample")
-STAT_FUNCS = {"mean", "std", "median", "var", "min", "max", "quantile"}
+STAT_FUNCS = {"mean", "std", "median", "var", "min", "max", "quantile", "corr", "corrwith"}
+EVAL_METHODS = {"score", "predict", "predict_proba", "decision_function"}
+EVAL_SUFFIXES = ("_score", "_error", "_loss")  # sklearn.metrics naming
 # sklearn.preprocessing functions that learn statistics from the whole array they are given
 SCALE_FUNCS = {"scale", "minmax_scale", "maxabs_scale", "robust_scale", "quantile_transform", "power_transform"}
 AGG_METHODS = {"transform", "agg", "aggregate"}  # groupby(...).transform("mean") and friends
@@ -51,6 +54,19 @@ def _fit_category(method, cls):
     return _UNKNOWN_FIT[method][0], cls or _UNKNOWN_FIT[method][1]
 
 
+def _one_sided_slice(node):
+    """(key, side) for `x[:k]`, `x.iloc[k:]`, `x[i[:k]]`; None otherwise. Equal keys are complementary halves."""
+    tree = copy.deepcopy(node)
+    for part in ast.walk(tree):
+        if isinstance(part, ast.Slice) and part.step is None and (part.lower is None) != (part.upper is None):
+            side = "head" if part.lower is None else "tail"
+            bound = part.upper if part.lower is None else part.lower
+            key = ast.dump(bound)
+            part.lower = part.upper = None
+            return (key, ast.dump(tree)), side
+    return None
+
+
 # --------------------------------------------------------------------------- graph building
 class _Builder(ast.NodeVisitor):
     def __init__(self, tree):
@@ -62,6 +78,8 @@ class _Builder(ast.NodeVisitor):
         self.scale_names, self.prep_modules = {}, set()  # local alias -> function; aliases of sklearn.preprocessing
         self.numpy_names = set()  # min / max imported from numpy; the builtins are not data statistics
         self.parts = None  # per-element sources when the last inlined function returned a tuple
+        self.halves = {}  # slice key -> {"head" / "tail": (variable node, source nodes)}
+        self.loops = []  # one record per enclosing non-CV loop: did it fit, and did it score held-out data
         for n in ast.walk(tree):
             if not isinstance(n, ast.ImportFrom):
                 continue
@@ -141,10 +159,43 @@ class _Builder(ast.NodeVisitor):
         cls = self._recv_class(recv) if recv is not None else None
         if (cls, fname) in self.methods:
             return self._inline(self.methods[cls, fname], arg_list, kw_map, ln, bound=recv_srcs, cls=cls)
+        if self.loops:
+            self._watch_loop(fname, recv, args, ln)
         out = self._sklearn_node(node, fname, cls, recv, args)
         if out is None:
             out = self._scale_node(node, args) or self._stat_node(node, fname, recv, args | recv_srcs)
         return out or args | recv_srcs
+
+    def _watch_loop(self, fname, recv, args, lineno):
+        if fname == "fit" and recv is not None:
+            for loop in self.loops:
+                loop["fit"] = True
+        if fname not in EVAL_METHODS and not str(fname).endswith(EVAL_SUFFIXES):
+            return
+        splits = {
+            self.g.nodes[a]["holdout"]
+            for s in args
+            for a in nx.ancestors(self.g, s) | {s}
+            if "holdout" in self.g.nodes[a]
+        }
+        for loop in self.loops:
+            # a split made inside the loop gives every iteration its own test set: that is repeated evaluation
+            if any(int(split[1:]) < loop["start"] for split in splits):
+                loop["eval"] = lineno
+
+    def _loop_body(self, node, is_cv):
+        if not is_cv:
+            self.loops.append({"start": self.n, "fit": False, "eval": None})
+        self.loop_depth += is_cv
+        for st in node.body:
+            self.visit(st)
+        self.loop_depth -= is_cv
+        if not is_cv:
+            loop = self.loops.pop()
+            if loop["fit"] and loop["eval"]:
+                self._node("test_reuse", set(), loop["eval"], name="loop")
+        for st in node.orelse:
+            self.visit(st)
 
     def _sklearn_node(self, node, fname, cls, recv, args):
         """Node for a split, cross-validation or estimator fit call, else None."""
@@ -254,8 +305,45 @@ class _Builder(ast.NodeVisitor):
         for t in node.targets:
             if isinstance(t, ast.Name):
                 self.objcls[t.id] = cls  # also clears a stale class when the name is rebound
-            if not self._unpack(t, call, srcs, parts, node.lineno):
-                self._bind(t, srcs, node.lineno)
+            if self._unpack(t, call, srcs, parts, node.lineno) or self._pairwise(t, node.value):
+                continue
+            self._bind(t, srcs, node.lineno)
+            self._note_slice(t, node.value, srcs, node.lineno)
+
+    def _pairwise(self, t, value):
+        """`tr, te = x[:k], x[k:]`: bind element by element. False if the shapes do not line up."""
+        sequences = (ast.Tuple, ast.List)
+        if not (isinstance(t, sequences) and isinstance(value, sequences) and len(t.elts) == len(value.elts)):
+            return False
+        for target, element in zip(t.elts, value.elts, strict=True):
+            srcs = self._expr(element)
+            self._bind(target, srcs, value.lineno)
+            self._note_slice(target, element, srcs, value.lineno)
+        return True
+
+    def _note_slice(self, t, value, srcs, lineno):
+        """Two names holding complementary slices of one array are a train/test split written by hand."""
+        found = _one_sided_slice(value) if isinstance(t, ast.Name) else None
+        if not found:
+            return
+        key, side = found
+        halves = self.halves.setdefault(key, {})
+        halves[side] = (self.cur[t.id], srcs)
+        if len(halves) < 2:
+            return
+        sources = halves["head"][1] | halves["tail"][1]
+        (split,) = self._node("split", sources, lineno, name="manual slice split")
+        for part, half in (("train", "head"), ("test", "tail")):
+            var = halves[half][0]
+            self.g.add_edge(split, var)
+            self._mark(var, part, split)
+        del self.halves[key]
+
+    def _mark(self, var, part, split):
+        """Record which side of which split a variable is. Only an outermost split's test side is held out."""
+        self.g.nodes[var]["split_part"] = part
+        if part == "test" and not any(self.g.nodes[a]["kind"] == "split" for a in nx.ancestors(self.g, split)):
+            self.g.nodes[var]["holdout"] = split
 
     def _unpack(self, t, call, srcs, parts, lineno):
         """Element-wise assignment for `a, b = split` or `a, b = helper()`. False if neither applies."""
@@ -271,7 +359,8 @@ class _Builder(ast.NodeVisitor):
             if isinstance(e, ast.Name):
                 nid = self._assign(e.id, srcs if is_split else parts[idx], lineno)
                 if is_split:  # outputs alternate train, test, train, test, ...
-                    self.g.nodes[nid]["split_part"] = "test" if idx % 2 else "train"
+                    (split,) = self.g.predecessors(nid) if len(srcs) != 1 else srcs
+                    self._mark(nid, "test" if idx % 2 else "train", split)
         return True
 
     def _bind(self, t, srcs, lineno):
@@ -316,15 +405,13 @@ class _Builder(ast.NodeVisitor):
 
     def visit_For(self, node):
         srcs = self._expr(node.iter)
-        in_cv = any(self.g.nodes[s]["kind"] == "cv_split" for s in srcs)
         for name in self._targets(node.target):
             self._assign(name, srcs, node.lineno)
-        self.loop_depth += in_cv
-        for st in node.body:
-            self.visit(st)
-        self.loop_depth -= in_cv
-        for st in node.orelse:
-            self.visit(st)
+        self._loop_body(node, any(self.g.nodes[s]["kind"] == "cv_split" for s in srcs))
+
+    def visit_While(self, node):
+        self._expr(node.test)
+        self._loop_body(node, False)
 
 
 # --------------------------------------------------------------------------- rules
@@ -457,11 +544,28 @@ def rule_cv_leakage(g):
     return out
 
 
+def rule_test_reuse(g):
+    lines = sorted({g.nodes[n]["lineno"] for n in _nodes(g, "test_reuse")})
+    return [
+        Finding(
+            LAYER,
+            f"loop@L{line}",
+            "test-set-reuse",
+            3,
+            f"Line {line} scores the held-out partition inside a loop that also fits models. If any choice is made "
+            f"from those scores, the reported test performance is optimistic.",
+            "Choose with a validation split or cross-validation; score the test set once.",
+        )
+        for line in lines
+    ]
+
+
 RULES = [
     partial(_rule_before_split, cats=("preproc",), kinds=FIT_OR_STAT),
     rule_fit_on_test,
     *(partial(_rule_before_split, cats=(cat,)) for cat in ("selection", "target_encoding", "oversample")),
     rule_cv_leakage,
+    rule_test_reuse,
 ]
 
 

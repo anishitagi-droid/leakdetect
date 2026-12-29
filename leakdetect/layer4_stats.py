@@ -18,6 +18,9 @@ Honest limitations (also surfaced in `notes`):
 
 from __future__ import annotations
 
+from dataclasses import replace
+from itertools import combinations
+
 import numpy as np
 import pandas as pd
 from pandas.api.types import is_datetime64_any_dtype, is_timedelta64_dtype
@@ -32,6 +35,8 @@ from .schema import Finding, LayerResult
 
 LAYER = 4
 LOW_DIM_COLS = 8  # at or below this width, identical rows are weak evidence of repeated entities
+MAX_PAIR_COLUMNS = 100  # every pair is screened, so cost grows with the square of this (4950 pairs)
+SCREEN_ROWS = 2000
 MAX_LEVELS = 50  # categorical columns with more levels are dropped (IDs, free text, names)
 MIN_ROWS = 20  # below this, cross-validation and nearest-neighbour MI estimates are meaningless
 MAX_TARGET_VALUES = 20  # a numeric target with more distinct values is a regression target, not a class label
@@ -90,33 +95,44 @@ def _unique_names(columns):
     return out
 
 
-def _encode(X, max_levels):
-    """(NaN-free float matrix, notes): a note for every column dropped, imputed or flagged."""
-    notes = []
+def _numeric(X, notes):
     num = X.select_dtypes(include=["number", "bool"]).astype(float)
     if n_inf := int(np.isinf(num).sum().sum()):
         num = num.replace([np.inf, -np.inf], np.nan)
         notes.append(f"treated {n_inf} infinite value(s) as missing")
+    return num
+
+
+def _note_dropped(notes, cols, why):
+    if cols:
+        notes.append(f"dropped {len(cols)} column(s), {why}: {cols[:8]}")
+
+
+def _presence_flags(X, columns, notes):
+    """WHETHER a text / date value is present can leak the label, even when the value itself is unusable."""
+    absent = X[columns].isna()
+    absent = absent.loc[:, absent.any() & ~absent.all()].astype(float).add_suffix("__missing")
+    if absent.shape[1]:
+        notes.append(f"added missing-value indicators for text / date column(s): {list(absent.columns)[:8]}")
+    return absent
+
+
+def _encode(X, max_levels):
+    """(NaN-free float matrix, notes): a note for every column dropped, imputed or flagged."""
+    notes = []
+    num = _numeric(X, notes)
     when = [c for c in X.columns if is_datetime64_any_dtype(X[c]) or is_timedelta64_dtype(X[c])]
     cat = X.drop(columns=[*num.columns, *when]).astype("object")
     wide = [c for c in cat if cat[c].nunique() > max_levels]
     all_nan = [c for c in num if num[c].isna().all()]
-    for cols, why in (
-        (when, "datetime/timedelta (convert to numeric features first)"),
-        (wide, f"more than {max_levels} distinct categories (ID / free text?)"),
-        (all_nan, "entirely missing"),
-    ):
-        if cols:
-            notes.append(f"dropped {len(cols)} column(s), {why}: {cols[:8]}")
+    _note_dropped(notes, when, "datetime/timedelta (convert to numeric features first)")
+    _note_dropped(notes, wide, f"more than {max_levels} distinct categories (ID / free text?)")
+    _note_dropped(notes, all_nan, "entirely missing")
     num, cat = num.drop(columns=all_nan), cat.drop(columns=wide)
-    # WHETHER a text / date value is present can leak the label. With two or more levels "missing" has no column of
-    # its own (get_dummies may even make it the baseline), so it gets one.
+    # With two or more levels "missing" has no column of its own (get_dummies may even make it the baseline)
     gappy = [c for c in cat if X[c].isna().any() and X[c].nunique() > 1]
     cat = cat.fillna("__missing__")
-    absent = X[[*when, *wide, *gappy]].isna()
-    absent = absent.loc[:, absent.any() & ~absent.all()].astype(float).add_suffix("__missing")
-    if absent.shape[1]:
-        notes.append(f"added missing-value indicators for text / date column(s): {list(absent.columns)[:8]}")
+    absent = _presence_flags(X, [*when, *wide, *gappy], notes)
     missing = [c for c in num if num[c].isna().any()]
     if missing:
         notes.append(
@@ -184,10 +200,12 @@ def _forest_auc(X, y, folds, seed):
     ).mean()
 
 
-def drop_impact(X, y, findings, full_auc, seed=0, min_severity=4):
+def drop_impact(X, y, findings, full_auc, seed=0, min_severity=3):
     """Re-fit without the features flagged at `min_severity`+ and report how far the cross-validated AUC falls.
     Returns {"features", "with", "without"} or None when nothing qualifies / nothing would be left to fit."""
-    flagged = sorted({f.feature_or_step for f in findings if f.severity >= min_severity} & set(X.columns))
+    # review-level suspects are removed too: two columns carrying the same leak hide each other if only one goes
+    named = {name for f in findings if f.severity >= min_severity for name in f.feature_or_step.split(" + ")}
+    flagged = sorted(named & set(X.columns))
     if not flagged or len(flagged) == X.shape[1]:
         return None
     return {
@@ -301,6 +319,73 @@ def perfect_separation(X, y, min_support=0.10, alpha=0.01, strong_coverage=0.9):
     return findings
 
 
+def _linear_scores(train, labels, test):
+    """Fisher discriminant with a tiny ridge: finds exact sums / differences of collinear columns and, unlike
+    sklearn's eigen solver, cannot fail on a column that is constant within a fold."""
+    centre, scale = train.mean(axis=0), train.std(axis=0)
+    scale[scale == 0] = 1.0
+    a, b = (train - centre) / scale, (test - centre) / scale
+    means = [a[labels == k].mean(axis=0) for k in (0, 1)]
+    within = sum(np.cov(a[labels == k], rowvar=False, bias=True) * (labels == k).mean() for k in (0, 1))
+    return b @ np.linalg.solve(within + 1e-6 * np.eye(a.shape[1]), means[1] - means[0])
+
+
+def _tree_scores(train, labels, test):
+    """A shallow tree: finds XOR-like pairs, which no weighted sum can."""
+    return DecisionTreeClassifier(max_depth=4, random_state=0).fit(train, labels).predict_proba(test)[:, 1]
+
+
+def two_column_leaks(X, y, single_auc, seed=0, threshold=0.995):
+    """(findings, notes) for pairs that are near-perfect together although neither column is alone.
+
+    Every pair is screened in-sample (cheap, optimistic); only survivors are cross-validated."""
+    weak = [c for c in X.columns if single_auc[c] < 0.95]
+    if len(weak) > MAX_PAIR_COLUMNS:
+        return [], [f"two-column search skipped: {len(weak)} candidate columns (limit {MAX_PAIR_COLUMNS})"]
+    rows = np.random.default_rng(seed).permutation(len(y))[:SCREEN_ROWS]
+    values, folds = {c: X[c].to_numpy(float) for c in weak}, _folds(y, seed)
+    findings, used = [], set()
+    for a, b in combinations(weak, 2):
+        if {a, b} & used:
+            continue
+        pair = np.column_stack([values[a], values[b]])
+        for score in (_tree_scores, _linear_scores):
+            if roc_auc_score(y[rows], score(pair[rows], y[rows], pair[rows])) < threshold:
+                continue
+            auc = np.mean([roc_auc_score(y[te], score(pair[tr], y[tr], pair[te])) for tr, te in folds])
+            if auc < threshold:
+                continue
+            used |= {a, b}
+            findings.append(
+                Finding(
+                    LAYER,
+                    f"{a} + {b}",
+                    "two-column-leak",
+                    4,
+                    f"'{a}' and '{b}' together reach CV AUC {auc:.3f}, but alone only {single_auc[a]:.3f} and "
+                    f"{single_auc[b]:.3f}. Features that jointly reconstruct the label are a common leak.",
+                    "Check how both columns are produced and whether either one is written after the outcome.",
+                )
+            )
+            break
+    return findings, []
+
+
+def declare_expected(findings, expected):
+    """Cap findings on columns the user has verified are available at prediction time: still shown, never failing."""
+    names = {name for c in expected for name in (c, f"{c}__missing")}
+
+    def known(feature):
+        return all(p in names or any(p.startswith(f"{c}_") for c in expected) for p in feature.split(" + "))
+
+    return [
+        replace(f, severity=min(f.severity, 2), evidence=f"{f.evidence} (Declared as expected.)")
+        if known(f.feature_or_step)
+        else f
+        for f in findings
+    ]
+
+
 def duplicate_rows(df):
     """Identical rows (features and target) land on both sides of almost any random split."""
     copies = int(df.duplicated(keep=False).sum())
@@ -409,7 +494,10 @@ def run_layer4(
     mi_ratio=0.5,
     groups=None,
     one_vs_rest=False,
+    expected=(),
 ):
+    if unknown := [c for c in expected if c not in df.columns]:
+        raise ValueError(f"expected column(s) not in the data: {unknown}")
     if len(df) < MIN_ROWS:
         raise ValueError(f"{len(df)} rows is too few for these statistics (minimum {MIN_ROWS})")
     if groups is not None:
@@ -423,6 +511,9 @@ def run_layer4(
     f1, tbl, full = single_feature_power(X, y, auc_threshold, seed)
     f2, mi_tbl = high_mutual_information(X, y, mi_ratio, seed)
     res.findings += f1 + f2 + perfect_separation(X, y) + duplicate_rows(df.drop(columns=[*ignored]))
+    pairs, pair_notes = two_column_leaks(X, y, tbl.set_index("feature").auc, seed)
+    res.findings += pairs
+    res.notes += pair_notes
     res.extras = {"single_feature": tbl, "mutual_information": mi_tbl, "full_model_auc": full}
     if feature_metadata is None:
         res.notes.append(
@@ -434,6 +525,7 @@ def run_layer4(
     res.notes.append(
         "Single-feature AUC / MI / stump findings are target-proxy EVIDENCE for human review, not proof of leakage."
     )
+    res.findings = declare_expected(res.findings, expected)
     if groups is not None:
         found, info = group_leakage(X, y, df[groups].to_numpy(), groups, seed)
         res.findings += found

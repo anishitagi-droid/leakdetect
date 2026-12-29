@@ -32,6 +32,7 @@ leakdetect data.csv --target y --positive 1 --drop row_id            # dataset c
 leakdetect data.csv --target y --positive 1 --group patient_id       # + entity leakage
 leakdetect data.csv --target y --positive 1 --script train.py        # + static check of the modelling script (Layer 1)
 leakdetect data.csv --target y --positive 1 --post-period closed_at  # + columns you know are filled in afterwards
+leakdetect data.csv --target y --positive 1 --expected petal_width  # verified available: report, never fail
 ```
 Exit status is 1 when a finding reaches `--fail-severity` (default 4), so it can gate CI. Severity 4+ is reserved for
 near-deterministic evidence; merely strong features are severity 3 ("review"), so use `--fail-severity 3` to be strict
@@ -47,12 +48,12 @@ data is not stored here), then `python demo/run_aer.py report` and `python demo/
 | 1 Static | fit / selection / encoding / oversampling before the split, CV leakage, fit on test data; follows local functions and methods. `analyze_steps` / `analyze_pipeline` take a step list or sklearn Pipeline | Python source, step list, sklearn Pipeline |
 | 2 Runtime | contaminated fits via row-level lineage, exact and near-duplicate rows across splits | instrumented estimators inside `with ProvenanceTracker()` |
 | 3 Point-in-time | wrong as-of joins, backfill leakage, online/offline skew in feature stores | label, feature and training-set tables |
-| 4 Statistical | single-feature predictors, high mutual information, perfect-separation rules, duplicate rows, declared post-period columns, entity leakage, and how far AUC falls without the flagged features | any CSV (NaNs and strings handled) |
+| 4 Statistical | single-feature predictors, high mutual information, perfect-separation rules, two-column leaks, duplicate rows, declared post-period columns, entity leakage, and how far AUC falls without the flagged features | any CSV (NaNs and strings handled) |
 
 ## What it found (all numbers measured in this repo)
 | dataset | finding | evidence |
 |---|---|---|
-| AER credit cards (1,319 x 11) | `expenditure`, `share` are post-outcome | RF AUC 0.994 -> 0.836 without them (10-seed mean; the tool's own single-seed estimate: 0.995 -> 0.829); `expenditure` is 0 for all 296 rejected rows |
+| AER credit cards (1,319 x 11) | `expenditure`, `share` are post-outcome | RF AUC 0.994 -> 0.836 without them (10-seed mean; the tool's own single-seed estimate: 0.995 -> 0.829); `expenditure` is 0 for all 296 rejected rows. `share` alone is only severity 3 (AUC just under 0.99), so it does not fail CI by itself |
 | Titanic (891 x 15, raw CSV) | `alive` is a copy of the target (sev 5/4/3) | AUC 1.000 -> 0.859 without it; the next-best feature (AUC 0.78) is correctly not flagged |
 | Parkinson's speech (252 x 750) | one severity-3 review item (`std_8th_delta`, a clean tail, AUC 0.77: probably a legitimately strong feature); the static check flags selection-before-split | 14 s runtime. The flagged bug costs +1.1pp (SE 0.4) on real labels but **+10.3pp on shuffled labels** (0.592 vs 0.489 honest) |
 | Orthodont, ChickWeight, VerbAgg (repeated measures) | 100% of test rows share an entity with train under a random split, yet random-vs-grouped AUC gaps are -0.024, +0.005, -0.002: nothing flagged, correctly | a synthetic memorisable-subjects control **is** flagged (random 0.899 vs grouped 0.445); 0 of 10 shuffled-id controls are |
@@ -75,15 +76,19 @@ On AER the same kind of pipeline bug costs only +0.1pp (n >> p), so a static fin
 Tests run in CI on Python 3.11-3.13 with the latest and the oldest supported dependencies. `benchmarks/` holds label
 formats and short scripts with known answers. The planted leaks are synthetic and mostly strong, and the code was fixed
 against `label_benchmark.py` and `script_benchmark.py`, so their scores are not accuracy estimates.
-`script_holdout.py` was not tuned against: 7/10 leaky and 6/6 clean scripts when written.
+The scores of `script_holdout.py` and `script_holdout2.py` are also no longer unbiased, because later checks were
+built knowing their cases.
 
-* Findings are evidence for review, not proof. Cleanly separable data (iris petals) fails like a leak; declare what you
-  know with `--post-period`.
-* Missed: leaks that need two columns together (XOR, sum), and labels copied with about 15% noise. A label copy with 5%
-  noise is usually only severity 3.
+* Findings are evidence for review, not proof. Cleanly separable data (iris petals) fails like a leak; once you have
+  checked a column, declare it with `--expected`.
+* A label copied with 5% noise is usually only severity 3, and one with about 15% noise is missed: statistically both
+  look like good features. `--fail-severity 3` is stricter and raises more false alarms.
+* Two-column leaks are searched exhaustively up to 100 columns (about 20-30 s at that width) and skipped, with a note,
+  above it. Leaks needing three or more columns are not searched.
 * Text and date columns are checked for presence only; values such as IDs that encode the label are not parsed.
-* Static analysis is straight-line. It does not see splits made by slicing, selection by pandas `corrwith`, or tuning
-  against the test set.
+* Static analysis is straight-line. In `script_holdout3.py`, written after the latest checks and never tuned against,
+  it caught 3/8 leaky scripts and passed 5/5 clean ones. It misses three-way slices, boolean-mask and `np.split`
+  splits, slices returned by a helper, and tuning inside a comprehension.
 * Entity leakage is detected only through its effect on AUC (`--group`); the only case where it fires is a synthetic
   control. Binary / one-vs-rest targets only.
 * Runtime tracking needs instrumented estimators and matches identical or near-identical rows only.

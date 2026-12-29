@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import sys
 from pathlib import Path
 
@@ -56,6 +57,9 @@ def main(argv=None) -> int:
     ap.add_argument(
         "--post-period", nargs="+", default=[], metavar="COL", help="columns only known after the prediction point"
     )
+    ap.add_argument(
+        "--expected", nargs="+", default=[], metavar="COL", help="columns verified available at prediction time"
+    )
     ap.add_argument("--script", help="python file with the modelling pipeline, checked statically (Layer 1)")
     ap.add_argument("--json", action="store_true", help="print the JSON report instead of markdown")
     ap.add_argument("--fail-severity", type=int, default=4, help="exit 1 at/above this severity; 0 never fails")
@@ -63,7 +67,7 @@ def main(argv=None) -> int:
 
     try:
         df = pd.read_csv(args.csv)
-        for col in (args.target, *args.drop, *args.post_period, *([args.group] if args.group else [])):
+        for col in (args.target, *args.drop, *args.post_period, *args.expected, *([args.group] if args.group else [])):
             if col not in df.columns:
                 raise ValueError(f"column {col!r} not in {args.csv} (columns: {list(df.columns)[:12]}...)")
         results = [
@@ -74,6 +78,7 @@ def main(argv=None) -> int:
                 drop_cols=args.drop,
                 groups=args.group,
                 one_vs_rest=args.one_vs_rest,
+                expected=args.expected,
                 feature_metadata=dict.fromkeys(args.post_period, "post_application") or None,
             )
         ]
@@ -90,7 +95,10 @@ def main(argv=None) -> int:
     for note in results[0].notes:
         if note.startswith("WARNING"):
             print(note, file=sys.stderr)
-    print(to_json(report) if args.json else to_markdown(report))
+    try:
+        print(to_json(report) if args.json else to_markdown(report), flush=True)
+    except BrokenPipeError:  # `leakdetect ... | head`: the reader left; the exit status still has to be right
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     worst = report["summary"]["max_severity"]
     return int(args.fail_severity > 0 and worst >= args.fail_severity)
 
