@@ -35,6 +35,8 @@ FIT_KINDS = {"fit", "fit_transform", "fit_resample"}
 FIT_OR_STAT = FIT_KINDS | {"stat"}
 CAT_FIT = ("preproc", "selection", "target_encoding", "oversample")
 STAT_FUNCS = {"mean", "std", "median", "var", "min", "max", "quantile", "corr", "corrwith"}
+ESTIMATOR_METHODS = {"fit", "fit_transform", "transform", "score", "predict", "predict_proba"}
+REPEATING_CALLS = {"map", "optimize", "minimize", "fmin"}  # call the function they are given over and over
 EVAL_METHODS = {"score", "predict", "predict_proba", "decision_function"}
 EVAL_SUFFIXES = ("_score", "_error", "_loss")  # sklearn.metrics naming
 # sklearn.preprocessing functions that learn statistics from the whole array they are given
@@ -54,17 +56,56 @@ def _fit_category(method, cls):
     return _UNKNOWN_FIT[method][0], cls or _UNKNOWN_FIT[method][1]
 
 
-def _one_sided_slice(node):
-    """(key, side) for `x[:k]`, `x.iloc[k:]`, `x[i[:k]]`; None otherwise. Equal keys are complementary halves."""
+def _slice_piece(node):
+    """`x[a:b]`, `x.iloc[b:]`, `x[i[:b]]` -> (base, (lower, upper)); None if there is no usable slice."""
     tree = copy.deepcopy(node)
     for part in ast.walk(tree):
-        if isinstance(part, ast.Slice) and part.step is None and (part.lower is None) != (part.upper is None):
-            side = "head" if part.lower is None else "tail"
-            bound = part.upper if part.lower is None else part.lower
-            key = ast.dump(bound)
-            part.lower = part.upper = None
-            return (key, ast.dump(tree)), side
+        if isinstance(part, ast.Slice) and part.step is None:
+            zero = isinstance(part.lower, ast.Constant) and part.lower.value == 0
+            lower = None if zero or part.lower is None else ast.dump(part.lower)
+            upper = None if part.upper is None else ast.dump(part.upper)
+            if lower or upper:
+                part.lower = part.upper = None
+                return ("slice", ast.dump(tree)), (lower, upper)
     return None
+
+
+def _mask_piece(node):
+    """`x[m]`, `x[~m]`, `x[col >= v]` -> (base and condition, is_negated); None otherwise."""
+    if not isinstance(node, ast.Subscript):
+        return None
+    index, negated = copy.deepcopy(node.slice), False
+    if isinstance(index, ast.UnaryOp) and isinstance(index.op, ast.Invert):
+        index, negated = index.operand, True
+    elif isinstance(index, ast.Compare) and len(index.ops) == 1:
+        opposite = {ast.GtE: ast.Lt, ast.LtE: ast.Gt, ast.NotEq: ast.Eq}.get(type(index.ops[0]))
+        if opposite:
+            index.ops, negated = [opposite()], True
+    elif not isinstance(index, ast.Name):
+        return None
+    return ("mask", ast.dump(node.value), ast.dump(index)), negated
+
+
+def _held_out_name(name):
+    return name.lower().startswith(("te", "val", "x_te", "x_val")) or "test" in name.lower() or "hold" in name.lower()
+
+
+def _query_piece(node):
+    """`x.query("col < v")` -> the same key / polarity as the mask `x[col < v]`."""
+    f = node.func if isinstance(node, ast.Call) else None
+    if not (isinstance(f, ast.Attribute) and f.attr == "query" and node.args):
+        return None
+    text = getattr(node.args[0], "value", None)
+    try:
+        condition = ast.parse(text, mode="eval").body if isinstance(text, str) else None
+    except SyntaxError:  # pandas query syntax that is not Python (backticks, @variables)
+        return None
+    return _mask_piece(ast.Subscript(value=f.value, slice=condition)) if condition else None
+
+
+def _piece(node):
+    """(key, data) if `node` selects a part of an array that could be one side of a hand-written split."""
+    return _slice_piece(node) or _mask_piece(node) or _query_piece(node)
 
 
 # --------------------------------------------------------------------------- graph building
@@ -78,9 +119,24 @@ class _Builder(ast.NodeVisitor):
         self.scale_names, self.prep_modules = {}, set()  # local alias -> function; aliases of sklearn.preprocessing
         self.numpy_names = set()  # min / max imported from numpy; the builtins are not data statistics
         self.parts = None  # per-element sources when the last inlined function returned a tuple
-        self.halves = {}  # slice key -> {"head" / "tail": (variable node, source nodes)}
+        self.pieces = {}  # base array -> parts of it assigned to names so far (hand-written splits)
+        self.numpy_modules = set()
+        self.sequences = {}  # name bound to a list / tuple literal -> [(sources, element)]
+        self.samples = {}  # name -> (base name, sources) for `name = base.sample(...)`
+        self.subsets = {}  # name -> base name for rows selected out of another frame
         self.loops = []  # one record per enclosing non-CV loop: did it fit, and did it score held-out data
+        self._scan_imports(tree)
+        self.methods = {
+            (c.name, m.name): m for c in tree.body if isinstance(c, ast.ClassDef) for m in c.body if isinstance(m, defs)
+        }
+        self.ret_stack = []  # one set of returned sources per active inline; its length is the inline depth
+        self.loop_depth = 0  # >0 while inside a CV loop body
+        self.n = 0
+
+    def _scan_imports(self, tree):
         for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                self.numpy_modules |= {a.asname or a.name for a in n.names if a.name == "numpy"}
             if not isinstance(n, ast.ImportFrom):
                 continue
             for a in n.names:
@@ -90,12 +146,6 @@ class _Builder(ast.NodeVisitor):
                     self.numpy_names.add(a.asname or a.name)
                 elif n.module == "sklearn" and a.name == "preprocessing":
                     self.prep_modules.add(a.asname or a.name)
-        self.methods = {
-            (c.name, m.name): m for c in tree.body if isinstance(c, ast.ClassDef) for m in c.body if isinstance(m, defs)
-        }
-        self.ret_stack = []  # one set of returned sources per active inline; its length is the inline depth
-        self.loop_depth = 0  # >0 while inside a CV loop body
-        self.n = 0
 
     def _new(self, **attrs):
         nid = f"n{self.n}"
@@ -145,11 +195,30 @@ class _Builder(ast.NodeVisitor):
             self.objcls[node.target.id] = self._recv_class(node.value) if isinstance(node.value, ast.Call) else None
             self._assign(node.target.id, srcs, node.lineno)
             return srcs
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            return self._comprehension(node)
         return set().union(*(self._expr(ch) for ch in ast.iter_child_nodes(node)))
+
+    def _comprehension(self, node):
+        """A comprehension is a loop: fitting and scoring the test set inside one is the same reuse."""
+        srcs, is_cv = set(), False
+        for gen in node.generators:
+            source = self._expr(gen.iter)
+            srcs |= source
+            is_cv |= any(self.g.nodes[s]["kind"] == "cv_split" for s in source)
+            for name in self._targets(gen.target):
+                self._assign(name, source, node.lineno)
+        self._open_loop(is_cv)
+        conditions = [c for gen in node.generators for c in gen.ifs]
+        elements = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+        for expr in (*conditions, *elements):
+            srcs |= self._expr(expr)
+        self._close_loop(is_cv)
+        return srcs
 
     def _call(self, node):
         fname, ln = self._fname(node.func), node.lineno
-        arg_list = [self._expr(a) for a in node.args]
+        arg_list = self._arguments(node, fname)
         kw_map = {k.arg: self._expr(k.value) for k in node.keywords}
         args = set().union(*arg_list, *kw_map.values())
         if isinstance(node.func, ast.Name) and fname in self.funcs:
@@ -162,9 +231,38 @@ class _Builder(ast.NodeVisitor):
         if self.loops:
             self._watch_loop(fname, recv, args, ln)
         out = self._sklearn_node(node, fname, cls, recv, args)
-        if out is None:
-            out = self._scale_node(node, args) or self._stat_node(node, fname, recv, args | recv_srcs)
-        return out or args | recv_srcs
+        if fname == "fit" and recv is not None and (out is None or cls in SEARCH_CV):
+            self._node("model_fit", args, ln, name=f"{cls or 'model'}.fit", cls=cls or "model")
+        return out or self._data_node(node, fname, recv, args, recv_srcs)
+
+    def _data_node(self, node, fname, recv, args, recv_srcs):
+        """Node for a call that is not an estimator (concat, scaling function, statistic); else its inputs."""
+        out = self._concat_node(node, fname, args) or self._scale_node(node, args)
+        return out or self._stat_node(node, fname, recv, args | recv_srcs) or args | recv_srcs
+
+    def _arguments(self, node, fname):
+        """Sources of the positional arguments. A function handed to `map` / `optimize` runs repeatedly: a loop."""
+        repeats = fname in REPEATING_CALLS
+        if repeats:
+            self._open_loop(False)
+        sources = [self._argument(node.func, a) for a in node.args]
+        if repeats:
+            for a in node.args:
+                if isinstance(a, ast.Name) and a.id in self.funcs:
+                    self._inline(self.funcs[a.id], [], {}, node.lineno)
+            self._close_loop(False)
+        return sources
+
+    def _argument(self, func, arg):
+        """Sources of one call argument. `model.score(x[800:], ...)` gets a node of its own, so that pairing it with
+        the other half later makes it part of a split."""
+        srcs = self._expr(arg)
+        if not (isinstance(func, ast.Attribute) and func.attr in ESTIMATOR_METHODS and _piece(arg)):
+            return srcs
+        name = f"<{ast.dump(arg)}>"
+        self._assign(name, srcs, arg.lineno)
+        self._note_piece(name, arg, srcs, arg.lineno)
+        return {self.cur[name]}
 
     def _watch_loop(self, fname, recv, args, lineno):
         if fname == "fit" and recv is not None:
@@ -183,17 +281,23 @@ class _Builder(ast.NodeVisitor):
             if any(int(split[1:]) < loop["start"] for split in splits):
                 loop["eval"] = lineno
 
-    def _loop_body(self, node, is_cv):
+    def _open_loop(self, is_cv):
         if not is_cv:
             self.loops.append({"start": self.n, "fit": False, "eval": None})
         self.loop_depth += is_cv
-        for st in node.body:
-            self.visit(st)
+
+    def _close_loop(self, is_cv):
         self.loop_depth -= is_cv
         if not is_cv:
             loop = self.loops.pop()
             if loop["fit"] and loop["eval"]:
                 self._node("test_reuse", set(), loop["eval"], name="loop")
+
+    def _loop_body(self, node, is_cv):
+        self._open_loop(is_cv)
+        for st in node.body:
+            self.visit(st)
+        self._close_loop(is_cv)
         for st in node.orelse:
             self.visit(st)
 
@@ -211,6 +315,29 @@ class _Builder(ast.NodeVisitor):
         if fname == "fit" and cls in SEARCH_CV:
             return self._node("cv_eval", args, ln, name=f"{cls}.fit")
         return self._fit_call(node, fname, cls, recv, args) if fname in FIT_KINDS else None
+
+    def _concat_node(self, node, fname, args):
+        """pd.concat([df, rare, rare]): the same rows appear twice, so a later split puts copies on both sides."""
+        if fname != "concat" or not node.args or any(k.arg == "axis" for k in node.keywords):
+            return None
+        names = self._listed_names(node.args[0])
+        repeated = len(names) != len(set(names)) or any(self.subsets.get(n) in names for n in names)
+        if not repeated:
+            return None
+        attrs = {"cls": "concat", "category": "oversample", "flow_only": True, "supervised": False}
+        return self._node("fit_transform", args, node.lineno, name="concat of repeated rows", **attrs)
+
+    def _listed_names(self, node):
+        """Names in `[a, b]`, `[a] + [b] * 3` and the like, repeated as often as they appear."""
+        if isinstance(node, ast.Name):
+            return [node.id]
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [name for e in node.elts for name in self._listed_names(e)]
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return self._listed_names(node.left) + self._listed_names(node.right)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            return self._listed_names(node.left) * 2
+        return []
 
     def _scale_node(self, node, args):
         func = self._scale_func(node.func)
@@ -301,6 +428,8 @@ class _Builder(ast.NodeVisitor):
         srcs = self._expr(node.value)
         call = node.value if isinstance(node.value, ast.Call) else None
         parts = self.parts if call else None  # set if the value is a local helper that returned a tuple
+        if isinstance(node.value, ast.Name):
+            parts = self.sequences.get(node.value.id)
         cls = self._recv_class(call) if call else None
         for t in node.targets:
             if isinstance(t, ast.Name):
@@ -308,7 +437,48 @@ class _Builder(ast.NodeVisitor):
             if self._unpack(t, call, srcs, parts, node.lineno) or self._pairwise(t, node.value):
                 continue
             self._bind(t, srcs, node.lineno)
-            self._note_slice(t, node.value, srcs, node.lineno)
+            if isinstance(t, ast.Name):
+                self._note_rows(t.id, node.value, srcs, node.lineno)
+
+    def _note_rows(self, name, value, srcs, lineno):
+        """Remember how `name` was carved out of other data: it matters for hand-written splits and concat."""
+        self._note_piece(name, value, srcs, lineno)
+        self.sequences.pop(name, None)
+        if isinstance(value, (ast.List, ast.Tuple)):
+            self.sequences[name] = [(self._expr(e), e) for e in value.elts]
+        self._note_sample(name, value, srcs, lineno)
+        base = self._row_subset_of(value)
+        if base and base != name:
+            self.subsets[name] = base
+
+    def _note_sample(self, name, value, srcs, lineno):
+        """`tr = x.sample(frac=.8)` followed by `te = x.drop(tr.index)` (or `~x.index.isin(tr.index)`)."""
+        f = value.func if isinstance(value, ast.Call) else None
+        if isinstance(f, ast.Attribute) and f.attr == "sample" and isinstance(f.value, ast.Name):
+            self.samples[name] = (f.value.id, srcs)
+            return
+        dump = ast.dump(value)
+        for sampled, (base, sampled_srcs) in list(self.samples.items()):
+            rest = f"id='{sampled}'" in dump and "attr='index'" in dump and f"id='{base}'" in dump
+            if rest and sampled in self.cur and name != sampled:
+                train = {"var": self.cur[sampled], "srcs": sampled_srcs, "split": None}
+                self._join(train, {"var": self.cur[name], "srcs": srcs, "split": None}, True, lineno)
+                del self.samples[sampled]
+
+    def _row_subset_of(self, value):
+        """Base name if `value` picks rows out of one frame: `x[mask]`, `x.loc[..]`, `x.sample()`, `x.query()`."""
+        if isinstance(value, ast.Call):
+            f = value.func
+            return self._root_name(f.value) if isinstance(f, ast.Attribute) and f.attr in ("sample", "query") else None
+        if isinstance(value, ast.Subscript) and isinstance(value.slice, (ast.Compare, ast.BinOp, ast.UnaryOp)):
+            return self._root_name(value.value)
+        return None
+
+    @staticmethod
+    def _root_name(node):
+        while isinstance(node, ast.Attribute):
+            node = node.value
+        return node.id if isinstance(node, ast.Name) else None
 
     def _pairwise(self, t, value):
         """`tr, te = x[:k], x[k:]`: bind element by element. False if the shapes do not line up."""
@@ -318,50 +488,110 @@ class _Builder(ast.NodeVisitor):
         for target, element in zip(t.elts, value.elts, strict=True):
             srcs = self._expr(element)
             self._bind(target, srcs, value.lineno)
-            self._note_slice(target, element, srcs, value.lineno)
+            if isinstance(target, ast.Name):
+                self._note_rows(target.id, element, srcs, value.lineno)
         return True
 
-    def _note_slice(self, t, value, srcs, lineno):
-        """Two names holding complementary slices of one array are a train/test split written by hand."""
-        found = _one_sided_slice(value) if isinstance(t, ast.Name) else None
+    def _note_piece(self, name, value, srcs, lineno):
+        """Names holding complementary parts of one array (adjacent slices, opposite masks) are a split."""
+        found = _piece(value)
         if not found:
             return
-        key, side = found
-        halves = self.halves.setdefault(key, {})
-        halves[side] = (self.cur[t.id], srcs)
-        if len(halves) < 2:
-            return
-        sources = halves["head"][1] | halves["tail"][1]
-        (split,) = self._node("split", sources, lineno, name="manual slice split")
-        for part, half in (("train", "head"), ("test", "tail")):
-            var = halves[half][0]
-            self.g.add_edge(split, var)
-            self._mark(var, part, split)
-        del self.halves[key]
+        key, data = found
+        new = {"var": self.cur[name], "srcs": srcs, "data": data, "name": name, "split": None}
+        others = self.pieces.setdefault(key, [])
+        for old in others:
+            pair = self._slice_pair(old, new) if key[0] == "slice" else self._mask_pair(old, new)
+            if pair:
+                self._join(*pair, lineno)
+                break
+        others.append(new)
 
-    def _mark(self, var, part, split):
+    @staticmethod
+    def _slice_pair(a, b):
+        """(train, test, test_is_final) for adjacent slices, else None. A middle slice is validation, not test."""
+        for first, second in ((a, b), (b, a)):
+            boundary = first["data"][1]
+            if boundary is not None and boundary == second["data"][0]:
+                return first, second, second["data"][1] is None
+        return None
+
+    @staticmethod
+    def _mask_pair(a, b):
+        """Which side is the test set cannot be known from a mask: go by the variable names, else the negated one."""
+        if a["data"] == b["data"]:
+            return None
+        named = [p for p in (a, b) if _held_out_name(p["name"])]
+        test = named[0] if len(named) == 1 else (a if a["data"] else b)
+        return (b if test is a else a), test, True
+
+    def _join(self, train, test, final, lineno):
+        split = train["split"] or test["split"]
+        sources = train["srcs"] | test["srcs"]
+        if split is None:
+            (split,) = self._node("split", sources, lineno, name="manual split")
+        for piece, part in ((train, "train"), (test, "test")):
+            if piece["split"] is None:  # a middle slice keeps the role it got first
+                piece["split"] = split
+                self.g.add_edge(split, piece["var"])
+                self._mark(piece["var"], part, split, final)
+
+    def _mark(self, var, part, split, final=True):
         """Record which side of which split a variable is. Only an outermost split's test side is held out."""
         self.g.nodes[var]["split_part"] = part
-        if part == "test" and not any(self.g.nodes[a]["kind"] == "split" for a in nx.ancestors(self.g, split)):
+        if (
+            part == "test"
+            and final
+            and not any(self.g.nodes[a]["kind"] == "split" for a in nx.ancestors(self.g, split))
+        ):
             self.g.nodes[var]["holdout"] = split
 
     def _unpack(self, t, call, srcs, parts, lineno):
-        """Element-wise assignment for `a, b = split` or `a, b = helper()`. False if neither applies."""
-        if call is None or not isinstance(t, (ast.Tuple, ast.List)):
+        """Element-wise assignment for `a, b = <split>`, `a, b = helper()` or `a, b = parts`."""
+        if not isinstance(t, (ast.Tuple, ast.List)) or not (call or parts):
             return False
-        # train_test_split called here, or handed straight through by a helper
-        is_split = self._fname(call.func) == "train_test_split" or (
-            bool(srcs) and all(self.g.nodes[s]["kind"] == "split" for s in srcs)
-        )
-        if not is_split and not (parts and len(parts) == len(t.elts)):
+        if call and self._is_split(call, srcs):
+            self._unpack_split(t, srcs, lineno, alternating=True)
+        elif call and self._is_numpy_split(call):
+            split = self._node("split", srcs, lineno, name="np.split")
+            self._unpack_split(t, split, lineno, alternating=False)
+        elif parts and len(parts) == len(t.elts):
+            for e, (found, expr) in zip(t.elts, parts, strict=True):
+                if isinstance(e, ast.Name):
+                    self._assign(e.id, found, lineno)
+                    self._note_piece(e.id, expr, found, lineno)
+        else:
             return False
-        for idx, e in enumerate(t.elts):
-            if isinstance(e, ast.Name):
-                nid = self._assign(e.id, srcs if is_split else parts[idx], lineno)
-                if is_split:  # outputs alternate train, test, train, test, ...
-                    (split,) = self.g.predecessors(nid) if len(srcs) != 1 else srcs
-                    self._mark(nid, "test" if idx % 2 else "train", split)
         return True
+
+    def _is_split(self, call, srcs):
+        """train_test_split called here, or handed straight through by a helper."""
+        if self._fname(call.func) == "train_test_split":
+            return True
+        return bool(srcs) and all(self.g.nodes[s]["kind"] == "split" for s in srcs)
+
+    def _is_numpy_split(self, call):
+        """np.split(x, [i, j]) over rows."""
+        f = call.func
+        return (
+            isinstance(f, ast.Attribute)
+            and f.attr in ("split", "array_split")
+            and isinstance(f.value, ast.Name)
+            and f.value.id in self.numpy_modules
+            and len(call.args) == 2
+            and isinstance(call.args[1], (ast.List, ast.Tuple))
+            and not any(k.arg == "axis" and getattr(k.value, "value", None) != 0 for k in call.keywords)
+        )
+
+    def _unpack_split(self, t, srcs, lineno, alternating):
+        """train_test_split outputs alternate train/test; np.split gives train, [validation...], test."""
+        (split,) = srcs
+        for idx, e in enumerate(t.elts):
+            if not isinstance(e, ast.Name):
+                continue
+            var = self._assign(e.id, srcs, lineno)
+            test = idx % 2 == 1 if alternating else idx > 0
+            self._mark(var, "test" if test else "train", split, alternating or idx == len(t.elts) - 1)
 
     def _bind(self, t, srcs, lineno):
         # X[col] = ... / X.attr = ... mutates the existing variable
@@ -391,8 +621,8 @@ class _Builder(ast.NodeVisitor):
     def visit_Return(self, node):
         parts = None
         if isinstance(node.value, ast.Tuple):  # keep positions, so `train, test = helper()` stays distinct
-            parts = [self._expr(e) for e in node.value.elts]
-            srcs = set().union(*parts)
+            parts = [(self._expr(e), e) for e in node.value.elts]
+            srcs = set().union(*(found for found, _ in parts))
         else:
             srcs = self._expr(node.value) if node.value else set()
         if self.ret_stack:
@@ -506,6 +736,23 @@ def rule_fit_on_test(g):
     ]
 
 
+def rule_model_fit_on_test(g):
+    """Fitting a model or a search object (preprocessing steps have their own rule) on the held-out partition."""
+    return [
+        Finding(
+            LAYER,
+            _step_label(d),
+            "fit-on-test-data",
+            4,
+            f"{d['name']}() at line {d['lineno']} is fit on data from the held-out test partition.",
+            "Fit and tune on training data only; use the test set once, for scoring.",
+        )
+        for F in _nodes(g, "model_fit")
+        for d in [g.nodes[F]]
+        if any("holdout" in g.nodes[a] for a in nx.ancestors(g, F))
+    ]
+
+
 def rule_cv_leakage(g):
     fits = _fits(g, CAT_FIT)
     out = []
@@ -566,6 +813,7 @@ RULES = [
     *(partial(_rule_before_split, cats=(cat,)) for cat in ("selection", "target_encoding", "oversample")),
     rule_cv_leakage,
     rule_test_reuse,
+    rule_model_fit_on_test,
 ]
 
 

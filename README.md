@@ -76,8 +76,6 @@ On AER the same kind of pipeline bug costs only +0.1pp (n >> p), so a static fin
 Tests run in CI on Python 3.11-3.13 with the latest and the oldest supported dependencies. `benchmarks/` holds label
 formats and short scripts with known answers. The planted leaks are synthetic and mostly strong, and the code was fixed
 against `label_benchmark.py` and `script_benchmark.py`, so their scores are not accuracy estimates.
-The scores of `script_holdout.py` and `script_holdout2.py` are also no longer unbiased, because later checks were
-built knowing their cases.
 
 * Findings are evidence for review, not proof. Cleanly separable data (iris petals) fails like a leak; once you have
   checked a column, declare it with `--expected`.
@@ -86,9 +84,10 @@ built knowing their cases.
 * Two-column leaks are searched exhaustively up to 100 columns (about 20-30 s at that width) and skipped, with a note,
   above it. Leaks needing three or more columns are not searched.
 * Text and date columns are checked for presence only; values such as IDs that encode the label are not parsed.
-* Static analysis is straight-line. In `script_holdout3.py`, written after the latest checks and never tuned against,
-  it caught 3/8 leaky scripts and passed 5/5 clean ones. It misses three-way slices, boolean-mask and `np.split`
-  splits, slices returned by a helper, and tuning inside a comprehension.
+* Static analysis is straight-line and pattern-based. On `script_holdout5.py`, written after every check and never tuned
+  against, it caught 5/9 leaky scripts and passed 7/7 clean ones. It missed full-data frequency encoding, tuning by
+  recursion, tuning a threshold on the test set without a model fit in the loop, and imputing from concatenated train and
+  test rows. `script_holdout.py` to `script_holdout4.py` are regression tests now, not accuracy estimates.
 * Entity leakage is detected only through its effect on AUC (`--group`); the only case where it fires is a synthetic
   control. Binary / one-vs-rest targets only.
 * Runtime tracking needs instrumented estimators and matches identical or near-identical rows only.
